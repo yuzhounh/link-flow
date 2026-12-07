@@ -19,6 +19,14 @@ final class FileDownloads {
     private final DownloadManager manager;
     private final SharedPreferences prefs;
     interface ProgressListener { void onProgress(org.json.JSONObject progress); }
+    static final class AutomaticDownload {
+        final long id;
+        final boolean finished;
+        AutomaticDownload(long id, boolean finished) {
+            this.id = id;
+            this.finished = finished;
+        }
+    }
     private final ProgressListener listener;
     private final java.util.Map<Long, String> tracked = new java.util.LinkedHashMap<>();
     private final java.util.Set<Long> active = new java.util.HashSet<>();
@@ -67,43 +75,58 @@ final class FileDownloads {
         String type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
         return type == null ? "application/octet-stream" : type;
     }
-    boolean receive(Uri uri, String token, String userAgent) {
+    AutomaticDownload receive(Uri uri, String token, String userAgent, long pendingId) {
         String key = "file:" + uri.buildUpon().clearQuery().fragment(null).build();
-        long id = prefs.getLong(key, -1);
-        if (id != -1 && status(id) == DownloadManager.STATUS_SUCCESSFUL && localFileExists(id)) {
-            report(id); return true;
-        }
+        long id = prefs.getLong(key, pendingId);
         if (id != -1) {
             int state = status(id);
-            if (state == DownloadManager.STATUS_PENDING || state == DownloadManager.STATUS_RUNNING || state == DownloadManager.STATUS_PAUSED || state == DownloadManager.STATUS_SUCCESSFUL) {
-                active.add(id); report(id); schedulePoll(); return true;
+            if (state == DownloadManager.STATUS_SUCCESSFUL && localFileExists(id)) {
+                report(id);
+                return new AutomaticDownload(id, true);
+            }
+            if (state == DownloadManager.STATUS_FAILED && attachmentWasRemoved(id)) {
+                report(id);
+                return new AutomaticDownload(id, true);
+            }
+            if (state == DownloadManager.STATUS_PENDING || state == DownloadManager.STATUS_RUNNING || state == DownloadManager.STATUS_PAUSED) {
+                tracked.putIfAbsent(id, key.substring(5));
+                active.add(id);
+                report(id);
+                schedulePoll();
+                return new AutomaticDownload(id, false);
             }
         }
-        return request(uri, token, userAgent, false);
+        return new AutomaticDownload(request(uri, token, userAgent, false), false);
     }
-    boolean request(Uri uri, String token, String userAgent, boolean openWhenReady) {
+    long request(Uri uri, String token, String userAgent, boolean openWhenReady) {
         String key = "file:" + uri.buildUpon().clearQuery().fragment(null).build();
         long previous = prefs.getLong(key, -1);
         if (previous != -1) {
             int status = status(previous);
             if (status == DownloadManager.STATUS_SUCCESSFUL && localFileExists(previous)) {
                 report(previous);
-                open(previous); return true;
+                if (openWhenReady) open(previous);
+                return previous;
             }
             if (status == DownloadManager.STATUS_PENDING || status == DownloadManager.STATUS_RUNNING || status == DownloadManager.STATUS_PAUSED) {
+                if (openWhenReady && !APK.equals(prefs.getString("mime:" + previous, "")))
+                    prefs.edit().putLong("pendingOpen", previous).apply();
                 active.add(previous); report(previous); schedulePoll();
-                return true;
+                return previous;
             }
             tracked.remove(previous); active.remove(previous);
         }
         String name = filename(uri), mime = mime(name);
         try {
+            // DownloadManager appends this path to a file URI, so encode the filename segment.
+            String destination = "LinkFlow/" + Uri.encode(System.currentTimeMillis() + "-" + name);
             DownloadManager.Request request = new DownloadManager.Request(uri).setTitle(name).setMimeType(mime)
                 .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "LinkFlow/" + System.currentTimeMillis() + "-" + name);
+                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, destination);
             if (token != null) request.addRequestHeader("X-LinkFlow-Token", token);
             request.addRequestHeader("User-Agent", userAgent);
             long id = manager.enqueue(request);
+            if (id == -1) throw new IllegalStateException("DownloadManager rejected the request");
             tracked.put(id, key.substring(5));
             active.add(id);
             SharedPreferences.Editor edit = prefs.edit().putLong(key, id).putString("mime:" + id, mime).putBoolean("watch:" + id, true);
@@ -111,19 +134,26 @@ final class FileDownloads {
             edit.apply();
             emit(id, "running", 0, 0, 0, "");
             schedulePoll();
-            return true;
+            return id;
         } catch (RuntimeException error) {
             // Show the failure on the card (status row) instead of a toast that covers it.
             try {
                 listener.onProgress(new org.json.JSONObject().put("url", key.substring(5)).put("downloadId", "0").put("status", "failed")
                     .put("percent", 0).put("received", 0).put("total", 0).put("detail", "请检查网络与存储空间后重试"));
             } catch (org.json.JSONException ignored) { }
-            return false;
+            return -1;
         }
     }
     private int status(long id) {
         try (Cursor cursor = manager.query(new DownloadManager.Query().setFilterById(id))) {
             return cursor != null && cursor.moveToFirst() ? cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)) : -1;
+        }
+    }
+    private boolean attachmentWasRemoved(long id) {
+        try (Cursor cursor = manager.query(new DownloadManager.Query().setFilterById(id))) {
+            if (cursor == null || !cursor.moveToFirst()) return false;
+            int reason = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON));
+            return reason == 404 || reason == 410;
         }
     }
     private boolean localFileExists(long id) {

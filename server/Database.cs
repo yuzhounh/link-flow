@@ -156,12 +156,7 @@ internal sealed class MessageDb
     public Dictionary<string, object?>? GetById(string id) =>
         Query("SELECT * FROM messages WHERE id = $p0", id).FirstOrDefault();
 
-    public Dictionary<string, object?>? Delete(string id)
-    {
-        var message = GetById(id);
-        if (message != null) Execute("DELETE FROM messages WHERE id = $p0", id);
-        return message;
-    }
+    public int Delete(string id) => Execute("DELETE FROM messages WHERE id = $p0", id);
 
     public int ClearAll() => Execute("DELETE FROM messages");
 

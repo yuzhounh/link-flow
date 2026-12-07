@@ -91,16 +91,19 @@
     return msg.device_name || (msg.sender === 'phone' ? '其他设备' : '电脑');
   }
 
-  function protectedThumbUrl(thumbPath, absolute = false) {
+  function protectedAttachmentUrl(directory, path, absolute) {
     const base = absolute ? window.location.origin : '';
     const tokenQuery = authToken ? `?token=${encodeURIComponent(authToken)}` : '';
-    return `${base}/thumbs/${encodeURI(thumbPath || '')}${tokenQuery}`;
+    const encodedPath = (path || '').split('/').map(encodeURIComponent).join('/');
+    return `${base}/${directory}/${encodedPath}${tokenQuery}`;
+  }
+
+  function protectedThumbUrl(thumbPath, absolute = false) {
+    return protectedAttachmentUrl('thumbs', thumbPath, absolute);
   }
 
   function protectedFileUrl(filePath, absolute = false) {
-    const base = absolute ? window.location.origin : '';
-    const tokenQuery = authToken ? `?token=${encodeURIComponent(authToken)}` : '';
-    return `${base}/files/${encodeURI(filePath || '')}${tokenQuery}`;
+    return protectedAttachmentUrl('files', filePath, absolute);
   }
 
   let ws = null;
@@ -298,6 +301,9 @@
   const RECONNECT_DELAYS_MS = [2500, 5000, 10000];
   let liveSyncRunning = false;
   let deferredLiveEvents = [];
+  let textReceipts = null;
+  let pendingText = null;
+  let draftRevision = 0;
 
   let currentConnState = 'connecting';
   function updateStatusText() {
@@ -338,16 +344,19 @@
     const tokenQuery = authToken ? `?token=${encodeURIComponent(authToken)}` : '';
     const wsUrl = `${protocol}//${location.host}/ws${tokenQuery}`;
 
-    ws = new WebSocket(wsUrl);
+    const socket = ws = new WebSocket(wsUrl);
+    textReceipts = null;
 
-    ws.onopen = () => {
+    socket.onopen = () => {
+      if (socket !== ws) return;
       disconnectedSince = 0;
       reconnectAttempts = 0;
       setConnState('connected');
       loadInitialData();
     };
 
-    ws.onmessage = (event) => {
+    socket.onmessage = (event) => {
+      if (socket !== ws) return;
       try {
         const data = JSON.parse(event.data);
         handleIncomingWS(data);
@@ -356,7 +365,9 @@
       }
     };
 
-    ws.onclose = () => {
+    socket.onclose = () => {
+      if (socket !== ws) return;
+      interruptTextSend();
       if (authToken || isHost) {
         if (!disconnectedSince) disconnectedSince = Date.now();
         setConnState('retrying');
@@ -371,12 +382,24 @@
       reconnectTimer = setTimeout(connectWebSocket, delay);
     };
 
-    ws.onerror = (err) => {
+    socket.onerror = (err) => {
       console.error('WebSocket error', err);
     };
   }
 
   function handleIncomingWS(data) {
+    if (data.type === 'text_receipt') {
+      finishTextSend(data.request_id, data.saved === true);
+      return;
+    }
+    if (textReceipts === false && pendingText?.timer != null && data.type === 'new_message') {
+      // Older desktop builds only echo the saved message to the timeline.
+      const msg = data.message;
+      if (msg.msg_type === 'text' && msg.sender === pendingText.sender &&
+          msg.device_name === pendingText.device && msg.content === pendingText.text) {
+        finishTextSend(pendingText.id, true);
+      }
+    }
     if (liveSyncRunning && ['new_message', 'message_deleted', 'messages_cleared'].includes(data.type)) {
       deferredLiveEvents.push(data);
       return;
@@ -399,6 +422,7 @@
       return;
     }
     if (data.type === 'connected') {
+      textReceipts = data.text_receipts === true;
       lanIp = data.lan_ip || location.hostname;
       port = data.port || location.port;
       autoClipboard = data.auto_clipboard;
@@ -445,6 +469,7 @@
         if (deleted) updateHistoryBannerCount();
         else refreshMonthsList().then(updateHistoryBannerCount);
       }
+      if (data.warning) showToast(data.warning, true);
     } else if (data.type === 'messages_cleared') {
       cancelTimelineRequests();
       chatHistory.innerHTML = '';
@@ -452,7 +477,7 @@
       monthCounts = {};
       hasMoreOlder = false;
       if (currentViewMonth) exitHistoryMode();
-      showToast('聊天记录已清空');
+      showToast(data.warning || '聊天记录已清空', Boolean(data.warning));
     } else if (data.type === 'wake_tab') {
       triggerTabWakeNotice();
     } else if (data.type === 'error') {
@@ -523,7 +548,7 @@
   function resumeSync() {
     if (document.visibilityState === 'hidden') return;
     // A suspended WebView may retain an OPEN socket which is no longer alive.
-    if (ws) { ws.onclose = null; ws.close(); ws = null; }
+    if (ws) { interruptTextSend(); ws.onclose = null; ws.close(); ws = null; }
     reconnectAttempts = 0;
     connectWebSocket();
     if (searchInput.value.trim()) searchInput.dispatchEvent(new Event('input'));
@@ -820,7 +845,7 @@
       addAction('📁 定位', () => revealInFolder(msg.id));
     } else {
       if (!isHost && msg.msg_type !== 'text') {
-        addAction('🔗 复制链接', () => { copyToClipboard(protectedFileUrl(msg.file_path, true)); showToast('已复制文件链接'); });
+        addAction('🔗 复制链接', () => copyAttachmentLink(msg.id));
         addAction('⬇️ 重新接收', () => window.LinkFlowDownloads.action('redownload', protectedFileUrl(msg.file_path)));
         if (hasThumb) addAction('⬇️ 接收压缩图', () => window.LinkFlowDownloads.action('receive', protectedThumbUrl(msg.thumb_path)));
       } else {
@@ -1011,25 +1036,61 @@
   }
 
   // 6. Sending Messages & Uploads
+  function finishTextSend(id, saved) {
+    if (!pendingText || pendingText.id !== id) return;
+    const submission = pendingText;
+    clearTimeout(submission.timer);
+    submission.timer = null;
+    sendBtn.removeAttribute('aria-busy');
+    if (!saved) {
+      showToast('未确认送达，可再次点击发送', true);
+      return;
+    }
+
+    pendingText = null;
+    if (draftRevision === submission.revision && messageInput.value === submission.draft) {
+      messageInput.value = '';
+      messageInput.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  }
+
+  function interruptTextSend() {
+    if (pendingText?.timer != null) finishTextSend(pendingText.id, false);
+  }
+
   function sendTextMessage() {
-    const text = messageInput.value.trim();
+    const draft = messageInput.value;
+    const text = draft.trim();
     if (!text) return;
 
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    if (pendingText?.timer != null) {
+      showToast('正在确认上一条消息，请稍候');
+      return;
+    }
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      showToast('已断开，正在重连…');
+      return;
+    }
+
+    const sender = currentDevice();
+    const device = getDeviceName();
+    const id = pendingText?.text === text && pendingText.sender === sender ? pendingText.id
+      : Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+    pendingText = { id, text, draft, sender, device, revision: draftRevision, timer: null };
+    try {
       ws.send(JSON.stringify({
         type: 'text',
-        sender: currentDevice(),
-        device: getDeviceName(),
+        request_id: id,
+        sender,
+        device,
         kind: deviceKind(),
         content: text,
         timestamp: Date.now()
       }));
-      messageInput.value = '';
-      messageInput.style.height = INPUT_BASE_H + 'px';
-      messageInput.style.overflowY = 'hidden';
-      window.LinkFlowSendMode?.();
-    } else {
-      showToast('已断开，正在重连…');
+      pendingText.timer = setTimeout(() => finishTextSend(id, false), 8000);
+      sendBtn.setAttribute('aria-busy', 'true');
+    } catch (_) {
+      finishTextSend(id, false);
     }
   }
 
@@ -1040,7 +1101,7 @@
   });
 
   messageInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       sendTextMessage();
     }
@@ -1056,6 +1117,7 @@
 
   // Auto-grow textarea smoothly
   messageInput.addEventListener('input', () => {
+    draftRevision++;
     messageInput.style.height = 'auto';
     const baseH = INPUT_BASE_H;
     const maxH = isMobile ? 120 : 160;
@@ -1199,30 +1261,59 @@
   });
 
   // 8. Clipboard Copy & Local Operations
-  function copyToClipboard(text) {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(() => {
-        showToast('已复制到剪贴板');
-      }).catch(() => fallbackCopy(text));
-    } else {
-      fallbackCopy(text);
-    }
+  async function copyToClipboard(text, reportFailure = true) {
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch (_) { /* Plain LAN HTTP and some browser permissions require the fallback. */ }
+    if (!copied) copied = fallbackCopy(text);
+    if (copied) showToast('已复制到剪贴板');
+    else if (reportFailure) showToast('复制失败', true);
+    return copied;
   }
 
   function fallbackCopy(text) {
+    const previousFocus = document.activeElement;
     const ta = document.createElement('textarea');
     ta.value = text;
+    ta.readOnly = true;
     ta.style.position = 'fixed';
     ta.style.opacity = '0';
     document.body.appendChild(ta);
     ta.select();
     try {
-      document.execCommand('copy');
-      showToast('已复制到剪贴板');
-    } catch (e) {
-      showToast('复制失败', true);
+      return document.execCommand('copy');
+    } catch (_) {
+      return false;
+    } finally {
+      ta.remove();
+      previousFocus?.focus({ preventScroll: true });
     }
-    document.body.removeChild(ta);
+  }
+
+  async function copyAttachmentLink(id, compressed = false) {
+    try {
+      const res = await apiFetch('/api/attachment-share', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, variant: compressed ? 'compressed' : 'original' }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.status !== 'ok' || !data.share_path?.startsWith('/share/')) {
+        showToast(data?.error || '电脑端无法生成附件分享链接', true);
+        return;
+      }
+      const link = new URL(data.share_path, window.location.origin).href;
+      if (!(await copyToClipboard(link, false))) {
+        const isEn = window.LinkFlowI18N?.isEn();
+        window.prompt(isEn ? 'Copy this file link (valid for 24 hours)' : '请复制附件链接（24 小时有效）', link);
+      }
+    } catch (_) {
+      showToast('生成附件分享链接失败，请重试', true);
+    }
   }
 
   async function copyMessage(msg, compressed = false) {
@@ -1267,8 +1358,7 @@
           // Fallback to link copy
         }
       }
-      copyToClipboard(fileUrl);
-      showToast('已复制文件下载链接');
+      await copyAttachmentLink(msg.id, compressed);
     }
   }
 
@@ -1346,12 +1436,25 @@
 
   function deleteMessage(msgId, isFile = false) {
     const tip = isFile ? '删除此记录及电脑端保存的文件吗？这会影响所有连接设备，手机已下载的副本不会自动删除。' : '确定删除此消息吗？';
-    if (confirm(tip)) {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'delete', id: msgId }));
-      } else {
-        apiFetch(`/api/messages?id=${encodeURIComponent(msgId)}`, { method: 'DELETE' });
+    if (confirm(tip)) deleteRecords(msgId);
+  }
+
+  async function deleteRecords(id) {
+    try {
+      const query = id ? `?id=${encodeURIComponent(id)}` : '';
+      const response = await apiFetch(`/api/messages${query}`, { method: 'DELETE' });
+      const result = await response.json();
+      if (!response.ok || result.status !== 'ok') {
+        showToast(result.error || '删除未完成，请重试', true);
+        return;
       }
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        handleIncomingWS({ type: id ? 'message_deleted' : 'messages_cleared', id, warning: result.warning });
+      } else if (result.warning) {
+        showToast(result.warning, true);
+      }
+    } catch (_) {
+      showToast('未能确认删除结果，请重新连接并同步', true);
     }
   }
 
@@ -1710,14 +1813,10 @@
   clearConfirmCancel.addEventListener('click', closeClearConfirm);
   clearConfirmModal.addEventListener('click', e => { if (e.target === clearConfirmModal) closeClearConfirm(); });
 
-  clearConfirmOk.addEventListener('click', async () => {
+  clearConfirmOk.addEventListener('click', () => {
     if (clearConfirmOk.disabled) return;
     closeClearConfirm();
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'clear_all' }));
-    } else {
-      await apiFetch('/api/messages', { method: 'DELETE' });
-    }
+    deleteRecords();
   });
 
   // 12. Lightbox Image

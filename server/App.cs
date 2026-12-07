@@ -17,11 +17,13 @@ using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.StaticFiles;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Logging;
 using Microsoft.Net.Http.Headers;
@@ -47,12 +49,14 @@ internal interface IHostBridge
 internal sealed class LinkFlowServer
 {
     private const string Category = "LinkFlow.Server";
+    private const string AttachmentSharePrefix = "/share/";
+    private static readonly TimeSpan AttachmentShareLifetime = TimeSpan.FromHours(24);
 
     private static readonly JsonSerializerOptions JsonOpts = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     private static readonly FileExtensionContentTypeProvider MimeTypes = new();
     private static readonly HashSet<string> ApiPaths = new(StringComparer.Ordinal)
     {
-        "/api/messages", "/api/months", "/api/upload", "/api/system/info", "/api/system/clipboard",
+        "/api/messages", "/api/months", "/api/upload", "/api/attachment-share", "/api/system/info", "/api/system/clipboard",
         "/api/system/open-file", "/api/system/copy-file", "/api/system/wake", "/api/system/shutdown",
     };
 
@@ -62,6 +66,7 @@ internal sealed class LinkFlowServer
     private readonly ConcurrentDictionary<WsClient, byte> _clients = new();
 
     private MessageDb _db = null!;
+    private ITimeLimitedDataProtector _attachmentShareProtector = null!;
     private WebApplication? _app;
     private string _token = "";
     private string _lanIp = "127.0.0.1";
@@ -105,6 +110,9 @@ internal sealed class LinkFlowServer
         builder.Logging.AddProvider(new FileLoggerProvider());
         builder.Logging.AddFilter("Microsoft", LogLevel.Warning);
         builder.Logging.AddFilter("System", LogLevel.Warning);
+        builder.Services.AddDataProtection().SetApplicationName("LinkFlow")
+            .PersistKeysToFileSystem(new DirectoryInfo(Path.Combine(_paths.DataDir, ".attachment-keys")))
+            .ProtectKeysWithDpapi();
         builder.WebHost.ConfigureKestrel(options =>
         {
             options.AddServerHeader = false;
@@ -113,6 +121,8 @@ internal sealed class LinkFlowServer
         });
 
         var app = builder.Build();
+        _attachmentShareProtector = app.Services.GetRequiredService<IDataProtectionProvider>()
+            .CreateProtector("LinkFlow.AttachmentShare.v1").ToTimeLimitedDataProtector();
         app.Use(async (context, next) =>
         {
             context.Response.Headers["X-Content-Type-Options"] = "nosniff";
@@ -353,6 +363,11 @@ internal sealed class LinkFlowServer
             if (await GuardAsync(ctx)) await HandleWebSocket(ctx);
             return true;
         }
+        if (path.StartsWith(AttachmentSharePrefix, StringComparison.Ordinal))
+        {
+            await ServeAttachmentShare(ctx, path[AttachmentSharePrefix.Length..]);
+            return true;
+        }
         if (path.StartsWith("/files/", StringComparison.Ordinal))
         {
             if (await GuardAsync(ctx)) await ServeManagedFile(ctx, _paths.FilesDir, path.Substring("/files/".Length));
@@ -379,6 +394,7 @@ internal sealed class LinkFlowServer
                 case "/api/messages": await HandleMessages(ctx); break;
                 case "/api/months": await HandleMonths(ctx); break;
                 case "/api/upload": await HandleUpload(ctx); break;
+                case "/api/attachment-share": await CreateAttachmentShare(ctx); break;
                 case "/api/system/info": await HandleSystemInfo(ctx); break;
                 case "/api/system/clipboard": await HandleClipboard(ctx); break;
                 case "/api/system/open-file": await HandleOpenFile(ctx); break;
@@ -439,32 +455,79 @@ internal sealed class LinkFlowServer
         if (!HttpMethods.IsDelete(method)) throw MethodNotAllowed();
 
         string? id = Arg(ctx, "id");
-        if (!string.IsNullOrEmpty(id))
-        {
-            Dictionary<string, object?>? deleted;
-            lock (_dataLock) deleted = _db.Delete(id);
-            if (deleted == null)
-            {
-                await WriteJson(ctx, new { error = "Message not found" }, 404);
-                return;
-            }
-            DeleteMessageFiles(deleted);
-            Broadcast(new { type = "message_deleted", id });
-            await WriteJson(ctx, new { status = "ok", deleted = id });
-            return;
-        }
-
-        RequireHost(ctx);
-        int count;
-        lock (_dataLock) count = ClearAllData();
-        Broadcast(new { type = "messages_cleared" });
-        await WriteJson(ctx, new { status = "ok", cleared_count = count });
+        bool clearAll = string.IsNullOrEmpty(id);
+        if (clearAll) RequireHost(ctx);
+        var (count, warning) = DeleteRecords(clearAll ? null : id);
+        if (clearAll) await WriteJson(ctx, new { status = "ok", cleared_count = count, warning });
+        else await WriteJson(ctx, new { status = "ok", deleted = id, warning });
     }
 
     private async Task HandleMonths(HttpContext ctx)
     {
         if (!HttpMethods.IsGet(ctx.Request.Method)) throw MethodNotAllowed();
         await WriteJson(ctx, new { status = "ok", months = _db.GetRecordedMonths() });
+    }
+
+    private async Task CreateAttachmentShare(HttpContext ctx)
+    {
+        if (!HttpMethods.IsPost(ctx.Request.Method)) throw MethodNotAllowed();
+        ctx.Response.Headers.CacheControl = "no-store";
+        JsonElement body;
+        try { body = await ReadJsonBody(ctx); }
+        catch (JsonException) { throw new HttpError(400, "无效的附件分享请求"); }
+
+        string? id = GetString(body, "id");
+        string variant = GetString(body, "variant") ?? "original";
+        if (string.IsNullOrEmpty(id) || variant is not ("original" or "compressed"))
+            throw new HttpError(400, "请选择要分享的附件");
+        if (FindShareAttachment(id, variant == "compressed") == null)
+            throw new HttpError(404, "附件不存在或已被删除");
+
+        string ticket = _attachmentShareProtector.Protect($"{variant}:{id}", AttachmentShareLifetime);
+        await WriteJson(ctx, new { status = "ok", share_path = AttachmentSharePrefix + ticket });
+    }
+
+    private async Task ServeAttachmentShare(HttpContext ctx, string ticket)
+    {
+        ctx.Response.Headers.CacheControl = "no-store";
+        if (!HttpMethods.IsGet(ctx.Request.Method) && !HttpMethods.IsHead(ctx.Request.Method))
+        {
+            await WriteJson(ctx, new { error = "Method Not Allowed" }, 405);
+            return;
+        }
+
+        string? attachment = null;
+        if (ticket.Length is > 0 and <= 2048)
+        {
+            try
+            {
+                string payload = _attachmentShareProtector.Unprotect(ticket);
+                int separator = payload.IndexOf(':');
+                if (separator > 0 && payload[..separator] is "original" or "compressed")
+                    attachment = FindShareAttachment(payload[(separator + 1)..], payload[..separator] == "compressed");
+            }
+            catch (Exception ex) when (ex is CryptographicException or FormatException)
+            {
+                // An invalid or expired ticket carries no attachment permissions.
+            }
+        }
+
+        if (attachment == null)
+        {
+            await WriteJson(ctx, new { error = "附件分享链接已失效，或文件已被删除" }, 404);
+            return;
+        }
+        await TypedResults.PhysicalFile(attachment, GuessMime(attachment),
+            fileDownloadName: Path.GetFileName(attachment), enableRangeProcessing: true).ExecuteAsync(ctx);
+    }
+
+    private string? FindShareAttachment(string id, bool compressed)
+    {
+        var message = _db.GetById(id);
+        if (message == null || !Equals(message["msg_type"], "file")) return null;
+        string? path = ManagedPath(compressed ? _paths.ThumbsDir : _paths.FilesDir,
+            message.GetValueOrDefault(compressed ? "thumb_path" : "file_path") as string);
+        return path != null && File.Exists(path) ? path : null;
     }
 
     private async Task HandleUpload(HttpContext ctx)
@@ -592,62 +655,49 @@ internal sealed class LinkFlowServer
         string? movedThumb = null;
         // Phone photos can be several MB; also keep a small JPEG that is handy to paste elsewhere.
         string? thumbTemp = await Task.Run(() => ImageCompressor.TryCompress(tempPath, fileName, UploadTempDir));
-        try
+        lock (_dataLock)
         {
-            lock (_dataLock)
+            try
             {
-                // Layout: data/files/YYYY-MM/, keep the original name,
-                // append a 13-digit millisecond timestamp only on collision.
+                // A record-owned path is never reused, even after an attachment is deleted.
                 string month = DateTime.Now.ToString("yyyy-MM", CultureInfo.InvariantCulture);
-                string targetDir = Path.Combine(_paths.FilesDir, month);
+                string recordId = Guid.NewGuid().ToString();
+                string relativeDir = $"{month}/{recordId}";
+                string targetDir = Path.Combine(_paths.FilesDir, month, recordId);
                 Directory.CreateDirectory(targetDir);
 
-                string safeName = fileName;
-                if (File.Exists(Path.Combine(targetDir, safeName)))
-                {
-                    var (stem, ext) = SplitExt(fileName);
-                    long ts = NowMs();
-                    safeName = $"{stem}-{ts}{ext}";
-                    while (File.Exists(Path.Combine(targetDir, safeName)))
-                    {
-                        ts++;
-                        safeName = $"{stem}-{ts}{ext}";
-                    }
-                }
-
-                string targetPath = Path.Combine(targetDir, safeName);
+                string targetPath = Path.Combine(targetDir, fileName);
                 File.Move(tempPath, targetPath);
                 movedPath = targetPath; // Only this request's successful move may be rolled back.
-                record = NewRecord(sender, "file", note.Trim(), safeName, $"{month}/{safeName}", size, GuessMime(fileName), device, kind);
+                record = NewRecord(sender, "file", note.Trim(), fileName, $"{relativeDir}/{fileName}",
+                    size, GuessMime(fileName), device, kind, recordId);
 
                 if (thumbTemp != null)
                 {
-                    string thumbDir = Path.Combine(_paths.ThumbsDir, month);
+                    string thumbDir = Path.Combine(_paths.ThumbsDir, month, recordId);
                     Directory.CreateDirectory(thumbDir);
-                    var (stem, _) = SplitExt(safeName);
+                    var (stem, _) = SplitExt(fileName);
                     string thumbName = $"{stem}_compressed.jpg";
-                    for (int n = 2; File.Exists(Path.Combine(thumbDir, thumbName)); n++)
-                        thumbName = $"{stem}_compressed_{n}.jpg";
                     string thumbPath = Path.Combine(thumbDir, thumbName);
                     File.Move(thumbTemp, thumbPath);
                     movedThumb = thumbPath;
-                    record["thumb_path"] = $"{month}/{thumbName}";
+                    record["thumb_path"] = $"{relativeDir}/{thumbName}";
                     record["thumb_size"] = new FileInfo(thumbPath).Length;
                 }
                 _db.Insert(record);
             }
-        }
-        catch
-        {
-            DeleteQuietly(movedPath);
-            DeleteQuietly(movedThumb);
-            DeleteQuietly(thumbTemp);
-            DeleteQuietly(tempPath);
-            ReportTransfer("failed", "保存失败，请发送端重试");
-            throw;
+            catch
+            {
+                DeleteQuietly(movedPath);
+                DeleteQuietly(movedThumb);
+                DeleteQuietly(thumbTemp);
+                DeleteQuietly(tempPath);
+                ReportTransfer("failed", "保存失败，请发送端重试");
+                throw;
+            }
+            Broadcast(new { type = "new_message", message = record, transfer_id = transferId });
         }
 
-        Broadcast(new { type = "new_message", message = record, transfer_id = transferId });
         await WriteJson(ctx, new { status = "ok", message = record });
     }
 
@@ -939,6 +989,7 @@ internal sealed class LinkFlowServer
             port = Port,
             auto_clipboard = _autoClipboard,
             is_host = client.IsHost,
+            text_receipts = true,
         }));
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
@@ -985,25 +1036,13 @@ internal sealed class LinkFlowServer
             switch (GetString(root, "type"))
             {
                 case "text":
-                {
-                    string content = (GetString(root, "content") ?? "").Trim();
-                    if (content.Length == 0) return;
-                    string sender = client.IsHost ? "pc" : "phone";
-                    var record = NewRecord(sender, "text", content, "", "", Encoding.UTF8.GetByteCount(content), "text/plain",
-                        CleanDeviceName(GetString(root, "device")), CleanDeviceKind(GetString(root, "kind")));
-                    lock (_dataLock) _db.Insert(record);
-                    if (sender == "phone" && _autoClipboard) _ = _host.SetClipboardText(content);
-                    Broadcast(new { type = "new_message", message = record });
+                    ReceiveText(client, root);
                     break;
-                }
                 case "delete":
                 {
                     string? id = GetString(root, "id");
                     if (string.IsNullOrEmpty(id)) return;
-                    Dictionary<string, object?>? deleted;
-                    lock (_dataLock) deleted = _db.Delete(id);
-                    if (deleted != null) DeleteMessageFiles(deleted);
-                    Broadcast(new { type = "message_deleted", id });
+                    DeleteRecords(id);
                     break;
                 }
                 case "clear_all":
@@ -1012,13 +1051,16 @@ internal sealed class LinkFlowServer
                         client.Send(Json(new { type = "error", error = "Clearing all data is only available on the host PC" }));
                         return;
                     }
-                    lock (_dataLock) ClearAllData();
-                    Broadcast(new { type = "messages_cleared" });
+                    DeleteRecords(null);
                     break;
                 case "ping":
                     client.Send(Json(new { type = "pong" }));
                     break;
             }
+        }
+        catch (HttpError ex)
+        {
+            client.Send(Json(new { type = "error", error = ex.Message }));
         }
         catch (Exception ex)
         {
@@ -1026,12 +1068,69 @@ internal sealed class LinkFlowServer
         }
     }
 
+    private void ReceiveText(WsClient client, JsonElement input)
+    {
+        string? requestId = GetString(input, "request_id");
+        string? recordId = null;
+        if (requestId != null)
+        {
+            if (!Guid.TryParseExact(requestId, "N", out var id))
+                throw new HttpError(400, "无效的发送编号，请重新发送");
+            recordId = id.ToString("N");
+        }
+
+        bool inserted = false;
+        string content = (GetString(input, "content") ?? "").Trim();
+        string sender = client.IsHost ? "pc" : "phone";
+        void Reply(bool saved)
+        {
+            if (requestId != null) client.Send(Json(new { type = "text_receipt", request_id = requestId, saved }));
+        }
+
+        if (content.Length == 0)
+        {
+            Reply(false);
+            return;
+        }
+
+        try
+        {
+            lock (_dataLock)
+            {
+                // Reuse the saved row when a connection drops after commit but before its receipt.
+                var previous = recordId == null ? null : _db.GetById(recordId);
+                if (previous != null)
+                {
+                    Reply(Equals(previous["msg_type"], "text") && Equals(previous["sender"], sender)
+                        && Equals(previous["content"], content));
+                    return;
+                }
+
+                var record = NewRecord(sender, "text", content, "", "", Encoding.UTF8.GetByteCount(content), "text/plain",
+                    CleanDeviceName(GetString(input, "device")), CleanDeviceKind(GetString(input, "kind")), recordId);
+                _db.Insert(record);
+                inserted = true;
+                Reply(true);
+                Broadcast(new { type = "new_message", message = record });
+            }
+        }
+        catch (SqliteException ex)
+        {
+            AppLog.Error(Category, "Could not save a text message", ex);
+            if (requestId != null) Reply(false);
+            else client.Send(Json(new { type = "error", error = "文字未能保存，请重试" }));
+        }
+
+        if (inserted && sender == "phone" && _autoClipboard) _ = _host.SetClipboardText(content);
+    }
+
     // ------------------------------------------------------------------ data helpers
 
     private static Dictionary<string, object?> NewRecord(string sender, string msgType, string content,
-        string fileName, string filePath, long fileSize, string mimeType, string deviceName = "", string deviceKind = "") => new()
+        string fileName, string filePath, long fileSize, string mimeType, string deviceName = "", string deviceKind = "",
+        string? id = null) => new()
     {
-        ["id"] = Guid.NewGuid().ToString(),
+        ["id"] = id ?? Guid.NewGuid().ToString(),
         ["timestamp"] = NowMs(),
         ["sender"] = sender,
         ["msg_type"] = msgType,
@@ -1046,90 +1145,94 @@ internal sealed class LinkFlowServer
         ["device_kind"] = deviceKind,
     };
 
-    private void DeleteMessageFiles(Dictionary<string, object?> message)
+    private (int Count, string? Warning) DeleteRecords(string? id)
     {
-        DeleteManaged(_paths.FilesDir, message.GetValueOrDefault("file_path") as string);
-        DeleteManaged(_paths.ThumbsDir, message.GetValueOrDefault("thumb_path") as string);
+        lock (_dataLock)
+        {
+            if (id == null)
+            {
+                var result = StageDeletion([(_paths.FilesDir, true), (_paths.ThumbsDir, true)], _db.ClearAll);
+                Broadcast(new { type = "messages_cleared", warning = result.Warning });
+                return result;
+            }
+
+            var message = _db.GetById(id) ?? throw new HttpError(404, "记录不存在或已被删除");
+            string? file = ManagedPath(_paths.FilesDir, message.GetValueOrDefault("file_path") as string);
+            string? thumb = ManagedPath(_paths.ThumbsDir, message.GetValueOrDefault("thumb_path") as string);
+            var deleted = StageDeletion([(file, false), (thumb, false)], () =>
+            {
+                int count = _db.Delete(id);
+                if (count == 0) throw new HttpError(409, "删除未完成，请刷新记录后重试");
+                return count;
+            });
+            Broadcast(new { type = "message_deleted", id, warning = deleted.Warning });
+            return deleted;
+        }
     }
 
-    private static void DeleteManaged(string baseDir, string? relative)
+    private (int Count, string? Warning) StageDeletion((string? Path, bool Directory)[] targets, Func<int> commit)
     {
-        string? full = ManagedPath(baseDir, relative);
-        if (full == null || !File.Exists(full)) return;
-        try
-        {
-            File.Delete(full);
-            AppLog.Info(Category, $"Deleted physical file: {full}");
-        }
-        catch (Exception ex)
-        {
-            AppLog.Error(Category, $"Failed to delete physical file {full}", ex);
-        }
-    }
-
-    /// <summary>Clears records and all managed files as one action, rolling back on failure.</summary>
-    private int ClearAllData()
-    {
-        string backupRoot = Path.Combine(_paths.DataDir, ".clear-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(backupRoot);
-        var moved = new List<(string Dir, string Backup)>();
-
-        void Rollback()
-        {
-            for (int i = moved.Count - 1; i >= 0; i--)
-            {
-                try
-                {
-                    if (Directory.Exists(moved[i].Dir)) Directory.Delete(moved[i].Dir, true);
-                    Directory.Move(moved[i].Backup, moved[i].Dir);
-                }
-                catch
-                {
-                    // Best effort.
-                }
-            }
-            try { Directory.Delete(backupRoot, true); } catch { }
-        }
-
-        try
-        {
-            foreach (string dir in new[] { _paths.FilesDir, _paths.ThumbsDir })
-            {
-                if (Directory.Exists(dir))
-                {
-                    string backup = Path.Combine(backupRoot, Path.GetFileName(dir));
-                    Directory.Move(dir, backup);
-                    moved.Add((dir, backup));
-                }
-                Directory.CreateDirectory(dir);
-            }
-        }
-        catch
-        {
-            Rollback();
-            throw;
-        }
-
+        string staging = Path.Combine(_paths.DataDir, ".delete-" + Guid.NewGuid().ToString("N"));
+        var moved = new List<(string Path, string Staged, bool Directory)>();
         int count;
         try
         {
-            count = _db.ClearAll();
-        }
-        catch
-        {
-            Rollback();
-            throw;
-        }
+            foreach (var (path, directory) in targets)
+            {
+                if (path == null) continue;
+                try { File.GetAttributes(path); }
+                catch (FileNotFoundException) { continue; }
+                catch (DirectoryNotFoundException) { continue; }
 
-        try
-        {
-            Directory.Delete(backupRoot, true);
+                string staged = Path.Combine(staging, Path.GetRelativePath(_paths.DataDir, path));
+                Directory.CreateDirectory(Path.GetDirectoryName(staged)!);
+                if (directory) Directory.Move(path, staged);
+                else File.Move(path, staged);
+                moved.Add((path, staged, directory));
+            }
+            count = commit();
         }
         catch (Exception ex)
         {
-            AppLog.Warn(Category, "Cleared records but could not remove temporary file backup", ex);
+            AppLog.Error(Category, "Could not delete records and attachments", ex);
+            bool restored = true;
+            for (int i = moved.Count - 1; i >= 0; i--)
+            {
+                var (path, staged, directory) = moved[i];
+                try
+                {
+                    if (directory) Directory.Move(staged, path);
+                    else File.Move(staged, path);
+                }
+                catch (Exception restoreError)
+                {
+                    restored = false;
+                    AppLog.Error(Category, $"Restore failed for {path}. Kept the original in {staged}", restoreError);
+                }
+            }
+            if (restored) RemoveDeletionStaging(staging);
+            throw new HttpError(409, restored
+                ? "删除未完成。请检查附件是否被占用以及存储状态后重试。"
+                : "删除未完成。部分附件保存在暂存目录，请在电脑的运行日志查看位置。");
         }
-        return count;
+
+        string? warning = RemoveDeletionStaging(staging) ? null
+            : "记录已删除，暂存文件清理失败。请在电脑的运行日志查看位置。";
+        return (count, warning);
+    }
+
+    private static bool RemoveDeletionStaging(string staging)
+    {
+        try
+        {
+            if (Directory.Exists(staging)) Directory.Delete(staging, true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn(Category, $"Could not remove staged deletion directory {staging}", ex);
+            return false;
+        }
     }
 
     private static string SafeFileName(string? raw)

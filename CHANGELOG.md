@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.3 - 2026-12-07
+
+- Windows and Android source version 0.4.3 includes the December 6 transfer and attachment fixes. Android build number is 24.
+
+## 2026-12-06 — Daily Windows and Android update (0.4.2)
+
+- File links preserve names containing # and other URL characters. Android build 23 also preserves the complete name when saving to Downloads.
+- Enter used to confirm an input method candidate leaves the draft in place. A server receipt confirms a saved message, and retrying the same request keeps one record.
+- New attachments have distinct addresses, and Android persists pending downloads so reconnecting can recover missed files.
+- Delete failures report the result and preserve staged originals when a restore fails. Attachment share links are valid for 24 hours and cover one file.
+
+## 2026-11-12 — Local Windows maintenance (0.4.2 unchanged)
+
+- Tray popup now reuses the WPF 12 DIP surface / 6 DIP highlight style. The 8 DIP top and bottom insets are balanced; existing commands and startup state refresh are retained. The main app remains WinForms.
+- Full Windows daily package updated in place; Android and user data unchanged. Menu checks passed; application not automatically started.
+
 ## 0.4.2 - 2026-10-23 (daily update)
 
 - Month history now loads bounded pages with a timestamp/ID cursor, including records sharing the same millisecond; month search respects its requested limit. Invalid month parameters return 400.

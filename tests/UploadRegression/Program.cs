@@ -1,6 +1,7 @@
 using System.Net;
 using System.Reflection;
 using System.Text;
+using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
@@ -114,6 +115,43 @@ try
     var secondPage = (List<Dictionary<string, object?>>)afterMethod.Invoke(database, new object[] { 100L, "cursor-a", 1 })!;
     Check((string)firstPage[0]["id"]! == "cursor-a" && (string)secondPage[0]["id"]! == "cursor-b", "Receive cursor handles timestamp ties");
     Console.WriteLine("PASS: automatic receive cursor pages tied timestamps and excludes phone uploads");
+
+    using var firstRecord = JsonDocument.Parse(((MemoryStream)first.Response.Body).ToArray());
+    var id = firstRecord.RootElement.GetProperty("message").GetProperty("id").GetString();
+    var delete = serverType.GetMethod("DeleteRecords", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    int recordsBeforeDelete = CountRecords();
+    using (new FileStream(existing, FileMode.Open, FileAccess.Read, FileShare.None))
+    {
+        ExpectDeleteFailure(() => delete.Invoke(server, [id]));
+    }
+    Check(CountRecords() == recordsBeforeDelete && File.ReadAllText(existing) == "original",
+        "a locked attachment must keep its record and bytes");
+
+    Sql("CREATE TRIGGER reject_delete BEFORE DELETE ON messages BEGIN SELECT RAISE(ABORT, 'fixture rejection'); END");
+    ExpectDeleteFailure(() => delete.Invoke(server, [id]));
+    Check(CountRecords() == recordsBeforeDelete && File.ReadAllText(existing) == "original",
+        "a rejected single delete must restore the original");
+    ExpectDeleteFailure(() => delete.Invoke(server, [null]));
+    Check(CountRecords() == recordsBeforeDelete && File.Exists(thumbs[0]) && File.ReadAllText(existing) == "original",
+        "a rejected clear must restore original files and thumbnails");
+    Sql("DROP TRIGGER reject_delete");
+    Console.WriteLine("PASS: locked attachments and rejected deletions retain records and file contents");
+
+    string rollbackFile = Path.Combine(filesRoot, "rollback fixture.txt");
+    File.WriteAllText(rollbackFile, "preserve these bytes");
+    var stage = serverType.GetMethod("StageDeletion", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    (string?, bool)[] targets = [(rollbackFile, false)];
+    Func<int> blockRestore = () =>
+    {
+        File.WriteAllText(rollbackFile, "another file appeared");
+        throw new IOException("fixture rejected the deletion");
+    };
+    ExpectDeleteFailure(() => stage.Invoke(server, [targets, blockRestore]));
+    string kept = Directory.GetDirectories(Path.Combine(tempRoot, "data"), ".delete-*")
+        .SelectMany(folder => Directory.GetFiles(folder, "rollback fixture.txt", SearchOption.AllDirectories)).Single();
+    Check(File.ReadAllText(rollbackFile) == "another file appeared" && File.ReadAllText(kept) == "preserve these bytes",
+        "when rollback is blocked, keep the staged original and the destination");
+    Console.WriteLine("PASS: unsuccessful restoration keeps the staged original");
 }
 finally
 {
@@ -125,4 +163,15 @@ finally
 static void Check(bool condition, string message)
 {
     if (!condition) throw new InvalidOperationException(message);
+}
+static void ExpectDeleteFailure(Action action)
+{
+    try { action(); }
+    catch (TargetInvocationException invoked) when (invoked.InnerException?.GetType().Name == "HttpError")
+    {
+        Check((int?)invoked.InnerException.GetType().GetProperty("Status")?.GetValue(invoked.InnerException) == 409,
+            "failed deletions must report a conflict");
+        return;
+    }
+    throw new InvalidOperationException("Deletion should have failed");
 }

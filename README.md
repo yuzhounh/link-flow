@@ -8,6 +8,8 @@
 
 <p align="center"><strong>手机、平板与电脑局域网直连，随手传文字、图片和文件。</strong></p>
 
+桌面快捷方式由 [生成脚本](scripts/create-desktop-shortcut.ps1) 维护：运行 `powershell.exe -NoProfile -File .\scripts\create-desktop-shortcut.ps1` 可创建快捷方式或仅更新已有备注；使用简洁中文和 Unicode 写入，保留脚本 UTF-8 BOM 编码。
+
 <p align="center">
   <a href="https://github.com/yuzhounh/link-flow/releases/latest"><img src="https://img.shields.io/github/v/release/yuzhounh/link-flow?style=flat&amp;color=0969da&amp;label=Release" alt="Latest stable release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat" alt="License: MIT"></a>
@@ -19,7 +21,7 @@
   <a href="https://github.com/yuzhounh/link-flow/releases/latest">下载发布版</a> · <a href="#快速开始">快速开始</a> · <a href="LICENSE">开源协议</a>
 </p>
 
-LinkFlow 像微信“文件传输助手”一样随手丢文字、截图、照片、视频、PDF、ZIP，但不依赖微信/QQ，零外部云端，局域网极速直连，手机、平板、其他电脑免装 App 扫码即用。当前日常版本为 **v0.4.2**（Windows 原生实现；公开 Release 版本单独维护）。
+LinkFlow 像微信“文件传输助手”一样随手丢文字、截图、照片、视频、PDF、ZIP，但不依赖微信/QQ，零外部云端，局域网极速直连，手机、平板、其他电脑免装 App 扫码即用。Windows 与 Android 当前源码版本为 **v0.4.3**。
 
 历史月份与实时记录共用每页30条的稳定游标，向上滚动继续加载；同一毫秒的消息按ID排序，不会因翻页漏项。旧页只插入新增卡片，保留现有下载卡片与滚动位置；切月、返回全部及搜索会取消过期分页。月份总数仍显示全月统计，搜索沿用200条请求上限。电脑WebView、浏览器与Android使用同一页面；数据及配对保留在原项目`data/`。
 

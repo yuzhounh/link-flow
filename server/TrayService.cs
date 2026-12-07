@@ -1,8 +1,5 @@
 using System;
-using System.Collections.Generic;
-using System.ComponentModel;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.IO;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -44,13 +41,13 @@ internal sealed class TrayContext : ApplicationContext
         {
             Icon = LoadTrayIcon(),
             Text = $"LinkFlow v{AppInfo.Version} (端口: {_server.Port})",
-            ContextMenuStrip = _menu,
             Visible = true,
         };
         _icon.MouseClick += (_, e) =>
         {
             if (e.Button == MouseButtons.Left) ShowMainWindow();
         };
+        _icon.MouseUp += (_, e) => { if (e.Button == MouseButtons.Right) _menu.Show(); };
         _icon.MouseDoubleClick += (_, e) =>
         {
             if (e.Button == MouseButtons.Left) ShowMainWindow();
@@ -215,226 +212,19 @@ internal static class Autostart
     }
 }
 
-/// <summary>
-/// Tray context menu with 14 DIP text, 32 DIP rows, full-width separators and
-/// trailing check marks, drawn with native GDI text at the monitor's real DPI.
-/// </summary>
-internal sealed class TrayMenu : ContextMenuStrip
+/// <summary>Existing tray commands presented with the 12/6 DIP WPF menu style.</summary>
+internal sealed class TrayMenu : RoundedTrayMenu
 {
-    internal static readonly Color TextColor = Color.FromArgb(0x1F, 0x23, 0x28);
-    internal static readonly Color HoverColor = Color.FromArgb(0xF3, 0xF4, 0xF6);
-    internal static readonly Color BorderColor = Color.FromArgb(0xDC, 0xE0, 0xE5);
-    internal static readonly Color SeparatorColor = Color.FromArgb(0xD3, 0xE3, 0xFD);
-    internal static readonly Color CheckColor = TextColor;
-
-    private readonly HashSet<ToolStripItem> _checked = new();
-    private Font _menuFont = new("Microsoft YaHei UI", 14f, GraphicsUnit.Pixel);
-    private int _dpi;
-
-    public TrayMenu()
-    {
-        ShowImageMargin = false;
-        ShowCheckMargin = false;
-        BackColor = Color.White;
-        ForeColor = TextColor;
-        Renderer = new TrayMenuRenderer(this);
-        DropShadowEnabled = !WinShell.IsWindows11;
-    }
-
-    private float _uiScale = 1f;
-
-    internal float UiScale => _uiScale;
-    internal Font MenuFont => _menuFont;
-
     public ToolStripMenuItem AddItem(string text, Action onClick)
     {
-        var item = new ToolStripMenuItem(text) { AutoSize = false };
+        var item = new ToolStripMenuItem(text);
         item.Click += (_, _) => onClick();
         Items.Add(item);
         return item;
     }
-
-    public void AddSeparator() => Items.Add(new ToolStripSeparator { AutoSize = false });
-
+    public void AddSeparator() => Items.Add(new ToolStripSeparator());
     public void SetChecked(ToolStripItem item, bool isChecked)
     {
-        if (isChecked) _checked.Add(item);
-        else _checked.Remove(item);
-        item.Invalidate();
-    }
-
-    internal bool IsChecked(ToolStripItem item) => _checked.Contains(item);
-
-    // Let DWM provide the same soft popup shadow as other Windows 11 applications.
-    protected override CreateParams CreateParams
-    {
-        get
-        {
-            var parameters = base.CreateParams;
-            if (WinShell.IsWindows11) parameters.Style |= 0x00040000; // WS_THICKFRAME
-            return parameters;
-        }
-    }
-
-    protected override void WndProc(ref Message m)
-    {
-        if (WinShell.IsWindows11 && m.Msg == 0x0083 && m.WParam != IntPtr.Zero) // WM_NCCALCSIZE
-        {
-            m.Result = IntPtr.Zero;
-            return;
-        }
-        base.WndProc(ref m);
-        if (!WinShell.IsWindows11) return;
-        if (m.Msg == 0x0024) // WM_GETMINMAXINFO: do not impose a normal window's minimum width.
-        {
-            System.Runtime.InteropServices.Marshal.WriteInt32(m.LParam, 24, 1);
-            System.Runtime.InteropServices.Marshal.WriteInt32(m.LParam, 28, 1);
-        }
-        if (m.Msg == 0x0084 && m.Result.ToInt32() is >= 10 and <= 18) m.Result = new IntPtr(1);
-    }
-
-    protected override void OnHandleCreated(EventArgs e)
-    {
-        base.OnHandleCreated(e);
-        WinShell.StyleMenuWindow(Handle);
-    }
-
-    protected override void OnOpening(CancelEventArgs e)
-    {
-        ApplyMetrics(WinShell.GetDpiAtCursor());
-        base.OnOpening(e);
-    }
-
-    private int Px(float value) => (int)Math.Round(value * UiScale);
-
-    /// <summary>Sizes everything in physical pixels for the monitor the menu opens on.</summary>
-    private void ApplyMetrics(int dpi)
-    {
-        if (dpi == _dpi) return;
-        _dpi = dpi;
-        _uiScale = dpi / 96f;
-
-        var oldFont = _menuFont;
-        _menuFont = new Font("Microsoft YaHei UI", 14f * UiScale, GraphicsUnit.Pixel);
-        Font = _menuFont;
-        oldFont.Dispose();
-
-        AutoSize = false; // ToolStripDropDownMenu otherwise replaces the measured width.
-        SuspendLayout();
-        Padding = new Padding(0, Px(8), 0, Px(8));
-
-        int textWidth = 0;
-        foreach (ToolStripItem item in Items)
-        {
-            if (item is ToolStripSeparator) continue;
-            var size = TextRenderer.MeasureText(item.Text ?? "", _menuFont, Size.Empty,
-                TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
-            textWidth = Math.Max(textWidth, size.Width);
-        }
-
-        int width = Math.Max(Px(188), textWidth + Px(64));
-        int height = Padding.Vertical;
-        foreach (ToolStripItem item in Items)
-        {
-            bool separator = item is ToolStripSeparator;
-            item.Margin = separator ? Padding.Empty : new Padding(Px(4), 0, Px(4), 0);
-            item.Padding = Padding.Empty;
-            item.Size = new Size(separator ? width : width - Px(8), separator ? Px(17) : Px(32));
-            height += item.Height;
-        }
-        Size = new Size(width, height);
-        ResumeLayout(true);
-    }
-}
-
-internal sealed class TrayMenuRenderer : ToolStripRenderer
-{
-    private readonly TrayMenu _menu;
-
-    public TrayMenuRenderer(TrayMenu menu) => _menu = menu;
-
-    protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
-    {
-        e.Graphics.Clear(Color.White);
-    }
-
-    protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
-    {
-        if (WinShell.IsWindows11) return; // DWM draws the rounded border on Windows 11
-        using var pen = new Pen(TrayMenu.BorderColor);
-        e.Graphics.DrawRectangle(pen, 0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
-    }
-
-    protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
-    {
-        if (!e.Item.Selected || !e.Item.Enabled) return;
-        float s = _menu.UiScale;
-        var rect = new RectangleF(0, 0, e.Item.Width, e.Item.Height);
-        var g = e.Graphics;
-        var previous = g.SmoothingMode;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        using (var path = RoundedRect(rect, 6 * s))
-        using (var brush = new SolidBrush(TrayMenu.HoverColor))
-        {
-            g.FillPath(brush, path);
-        }
-        g.SmoothingMode = previous;
-    }
-
-    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
-    {
-        float s = _menu.UiScale;
-        var item = e.Item;
-        int left = (int)Math.Round(16 * s);
-        var rect = new Rectangle(left, 0, Math.Max(0, item.Width - left - (int)Math.Round(26 * s)), item.Height);
-        TextRenderer.DrawText(e.Graphics, e.Text, _menu.MenuFont, rect,
-            item.Enabled ? TrayMenu.TextColor : Color.FromArgb(104, 113, 125),
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
-            TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-
-        if (_menu.IsChecked(item)) DrawCheckMark(e.Graphics, item, s);
-    }
-
-    protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
-    {
-        float s = _menu.UiScale;
-        int inset = 0;
-        int thickness = Math.Max(1, (int)Math.Round(s));
-        int y = (e.Item.Height - thickness) / 2;
-        using var brush = new SolidBrush(TrayMenu.SeparatorColor);
-        e.Graphics.FillRectangle(brush, inset, y, Math.Max(0, e.Item.Width - inset * 2), thickness);
-    }
-
-    private static void DrawCheckMark(Graphics g, ToolStripItem item, float s)
-    {
-        float cx = item.Width - 20 * s;
-        float cy = item.Height / 2f;
-        var previous = g.SmoothingMode;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        using (var pen = new Pen(TrayMenu.CheckColor, Math.Max(1.5f, 1.7f * s)))
-        {
-            pen.StartCap = LineCap.Round;
-            pen.EndCap = LineCap.Round;
-            pen.LineJoin = LineJoin.Round;
-            g.DrawLines(pen, new[]
-            {
-                new PointF(cx - 4 * s, cy),
-                new PointF(cx - 1.3f * s, cy + 2.8f * s),
-                new PointF(cx + 4 * s, cy - 3.2f * s),
-            });
-        }
-        g.SmoothingMode = previous;
-    }
-
-    private static GraphicsPath RoundedRect(RectangleF r, float radius)
-    {
-        float d = radius * 2;
-        var path = new GraphicsPath();
-        path.AddArc(r.X, r.Y, d, d, 180, 90);
-        path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-        path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-        path.CloseFigure();
-        return path;
+        if (item is ToolStripMenuItem menuItem) menuItem.Checked = isChecked;
     }
 }

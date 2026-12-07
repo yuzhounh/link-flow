@@ -4,11 +4,12 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
+    <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
     <AssemblyName>LinkFlow</AssemblyName>
     <RootNamespace>LinkFlow</RootNamespace>
-    <Version>0.4.2</Version>
+    <Version>0.4.3</Version>
     <Product>LinkFlow</Product>
     <ApplicationIcon>static\icon.ico</ApplicationIcon>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>

@@ -19,8 +19,8 @@ $shortcut.TargetPath = $exe
 $shortcut.Arguments = ''
 $shortcut.WorkingDirectory = $dist
 $shortcut.IconLocation = "$exe,0"
-$shortcut.Description = 'LinkFlow'
 $shortcut.Save()
+& (Join-Path $root 'scripts\create-desktop-shortcut.ps1') | Out-Null
 
 Write-Host '[4/4] Starting LinkFlow ...'
 Start-Process -FilePath $exe
