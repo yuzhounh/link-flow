@@ -1,6 +1,8 @@
 (() => {
   const states = new Map();
   const acknowledgements = new Map();
+  const changedDownloads = new Set();
+  let progressFrame = 0;
   // Shared line icons (icons.js), the same set the rest of the buttons use.
   const receiveIcon = window.LinkFlowIcons.svg('receive', 18);
   const shareIcon = window.LinkFlowIcons.svg('share', 18);
@@ -51,6 +53,7 @@
       const link = card.querySelector('.file-name[href]');
       const url = key(card.dataset.fileUrl || link?.href);
       if (!url || !link) continue;
+      card.dataset.downloadKey = url;
       const state = stateFor(card, url);
       let label = card.querySelector('.download-status');
       if (!label) {
@@ -95,9 +98,11 @@
       }
       // A compressed copy has its own status and must never mark the original received.
       for (const variant of card.querySelectorAll('.file-thumb-link')) {
-        if (key(variant.href) === url) continue;
+        const variantKey = key(variant.href);
+        if (variantKey === url) continue;
+        card.dataset.downloadThumbKey = variantKey;
         if (!variant.dataset.baseText) variant.dataset.baseText = variant.textContent;
-        const thumb = states.get(key(variant.href));
+        const thumb = states.get(variantKey);
         variant.textContent = variant.dataset.baseText + (thumb?.status === 'complete' ? ' · 已接收' : thumb?.status === 'running' ? ` · 接收中 ${Math.max(0, thumb.percent)}%` : '');
       }
     }
@@ -107,7 +112,14 @@
     const url = key(state.url);
     if (!url) return;
     states.set(url, state);
-    apply();
+    changedDownloads.add(url);
+    if (!progressFrame) progressFrame = requestAnimationFrame(() => {
+      progressFrame = 0;
+      for (const card of document.querySelectorAll('.file-card[data-download-key]')) {
+        if (changedDownloads.has(card.dataset.downloadKey) || changedDownloads.has(card.dataset.downloadThumbKey)) apply(card);
+      }
+      changedDownloads.clear();
+    });
   };
   document.addEventListener('click', event => {
     const card = event.target.closest?.('.file-card');

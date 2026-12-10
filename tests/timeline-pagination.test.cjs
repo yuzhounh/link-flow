@@ -16,7 +16,7 @@ class Node {
 }
 function fixture(){
  const chatHistory=new Node();const first={id:'z',timestamp:new Date(2026,8,5,10).getTime()};
- const ctx=vm.createContext({chatHistory,allMessages:[first],currentViewMonth:'2026-09',PAGE_SIZE:30,hasMoreOlder:true,loadingOlder:false,loadingView:false,timelineSeq:0,olderController:null,viewController:null,searchInput:{value:''},AbortController,AbortSignal,console,document:{createElement:()=>new Node(),createDocumentFragment:()=>Object.assign(new Node(),{fragment:true})},formatDateHeader:ts=>new Date(ts).toDateString(),appendMessageToUI:(msg,scroll,target=chatHistory)=>{const row=new Node();row.id=msg.id;target.appendChild(row);}});
+ const ctx=vm.createContext({chatHistory,allMessages:[first],currentViewMonth:'2026-09',PAGE_SIZE:30,hasMoreOlder:true,loadingOlder:false,liveSyncRunning:false,loadingView:false,timelineSeq:0,olderController:null,viewController:null,searchInput:{value:''},AbortController,AbortSignal,console,document:{createElement:()=>new Node(),createDocumentFragment:()=>Object.assign(new Node(),{fragment:true})},formatDateHeader:ts=>new Date(ts).toDateString(),appendMessageToUI:(msg,scroll,target=chatHistory)=>{const row=new Node();row.id=msg.id;target.appendChild(row);}});
  vm.runInContext(between('  function cancelTimelineRequests()','  // Prepends')+between('  async function loadOlderMessages()','  // A short page')+between('  function updateTopHint()','  function formatFileSize'),ctx);
  const divider=new Node();divider.className='timeline-date-divider';chatHistory.appendChild(divider);const existing=new Node();existing.id=first.id;existing.downloadState='in progress';chatHistory.appendChild(existing);
  return{ctx,first,existing,chatHistory};
@@ -45,4 +45,26 @@ test('a late older-page response cannot replace a newer month or search and canc
  finish({json:async()=>({status:'ok',messages:[{id:'stale',timestamp:0}]})});
  assert.equal(await loading,false);assert.deepEqual(Array.from(ctx.allMessages,x=>x.id),['new']);assert.equal(ctx.loadingOlder,false);
  ctx.searchInput.value='needle';assert.equal(await vm.runInContext('loadOlderMessages()',ctx),false);
+});
+
+test('a reconnect fills the gap back to the oldest loaded record', async () => {
+  const calls = [];
+  const rows = ['a', 'b', 'c', 'd', 'e', 'f'].map((id, i) => ({ id, timestamp: i < 2 ? 100 : 100 + i }));
+  const ctx = vm.createContext({
+    PAGE_SIZE: 2,
+    apiFetch: async path => {
+      const query = new URL(path, 'http://fixture').searchParams;
+      calls.push(query);
+      const timestamp = Number(query.get('before_ts') || Infinity);
+      const id = query.get('before_id') || '';
+      const page = rows.filter(row => row.timestamp < timestamp || (row.timestamp === timestamp && row.id < id))
+        .slice(-Number(query.get('limit')));
+      return { ok: true, json: async () => ({ status: 'ok', messages: page }) };
+    },
+  });
+  vm.runInContext(between('  async function readTimelineJson(', '  async function loadInitialData('), ctx);
+  const result = await ctx.fetchLoadedWindow('2026-09', rows[0], 2);
+  assert.deepEqual(Array.from(result.messages, row => row.id), ['a', 'b', 'c', 'd', 'e', 'f']);
+  assert.equal(calls[1].get('before_id'), 'e');
+  assert.ok(calls.every(query => query.get('month') === '2026-09'));
 });

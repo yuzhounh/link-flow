@@ -116,6 +116,9 @@
   let qrcodeObj = null;
   let allMessages = [];
   let currentViewMonth = null;
+  let searchResults = null;
+  let onlineDevices = 0;
+  let uploadReceipts = false;
 
   // Live view loads the newest PAGE_SIZE messages; older ones are pulled in when scrolling up.
   const PAGE_SIZE = 30;
@@ -155,6 +158,8 @@
   // Modals
   const qrModal = document.getElementById('qr-modal');
   const closeQrModal = document.getElementById('close-qr-modal');
+  // True when the QR code was opened from the settings list, so pairing success can close both layers.
+  let qrOpenedFromSettings = false;
   const qrUrlText = document.getElementById('qr-url-text');
   const copyUrlBtn = document.getElementById('copy-url-btn');
   const ipSelect = document.getElementById('ip-select');
@@ -164,14 +169,55 @@
   const openSettingsBtn = document.getElementById('open-settings-btn');
   const closeSettingsModal = document.getElementById('close-settings-modal');
   const settingsBody = settingsModal.querySelector('.modal-box');
+  const appContainer = document.getElementById('app-container');
+  const dialogs = [];
+
+  function showDialog(layer, initialFocus, trigger = document.activeElement) {
+    if (layer.classList.contains('open')) return;
+    const parent = dialogs.at(-1)?.layer;
+    if (parent) parent.inert = true;
+    appContainer.inert = true;
+    dialogs.push({ layer, trigger, initialFocus });
+    layer.classList.add('open');
+    initialFocus.focus({ preventScroll: true });
+  }
+
+  function hideDialog(layer) {
+    const index = dialogs.findIndex(item => item.layer === layer);
+    if (index < 0) return;
+    const [{ trigger }] = dialogs.splice(index, 1);
+    layer.classList.remove('open');
+    layer.inert = false;
+    if (index !== dialogs.length) return;
+    const next = dialogs.at(-1);
+    if (next) next.layer.inert = false;
+    appContainer.inert = Boolean(next);
+    if (trigger?.isConnected && trigger.tabIndex >= 0 && !trigger.closest('[inert]')) trigger.focus({ preventScroll: true });
+    else next?.initialFocus.focus({ preventScroll: true });
+  }
+
+  document.addEventListener('keydown', event => {
+    const dialog = dialogs.at(-1);
+    if (event.key !== 'Tab' || !dialog) return;
+    const controls = Array.from(dialog.layer.querySelectorAll('button, input, select, textarea, a[href], [tabindex]'))
+      .filter(el => el.tabIndex >= 0 && !el.disabled && el.getClientRects().length);
+    const at = controls.indexOf(document.activeElement);
+    if (at < 0 || at === (event.shiftKey ? 0 : controls.length - 1)) {
+      event.preventDefault();
+      (event.shiftKey ? controls.at(-1) : controls[0])?.focus();
+    }
+  });
+
   let settingsScrollTop = 0;
   function showSettings() {
-    settingsModal.classList.add('open');
+    showDialog(settingsModal, closeSettingsModal, openSettingsBtn);
+    openSettingsBtn.setAttribute('aria-expanded', 'true');
     settingsBody.scrollTop = settingsScrollTop;
   }
   function hideSettings() {
     if (settingsModal.classList.contains('open')) settingsScrollTop = settingsBody.scrollTop;
-    settingsModal.classList.remove('open');
+    hideDialog(settingsModal);
+    openSettingsBtn.setAttribute('aria-expanded', 'false');
   }
   const settingDarkTheme = document.getElementById('setting-dark-theme');
   const clearAllBtn = document.getElementById('clear-all-btn');
@@ -310,7 +356,9 @@
     const isEn = window.LinkFlowI18N ? window.LinkFlowI18N.isEn() : false;
     if (currentConnState === 'connected') {
       statusText.textContent = isHost
-        ? (isEn ? 'Device connected' : '已连接设备')
+        ? (onlineDevices > 0
+          ? (isEn ? `${onlineDevices} device${onlineDevices === 1 ? '' : 's'} connected` : `已连接 ${onlineDevices} 台设备`)
+          : (isEn ? 'Local service ready' : '本机服务已就绪'))
         : (isEn ? 'PC connected' : '已连接电脑');
     } else if (currentConnState === 'retrying') {
       const long = !isHost && disconnectedSince && Date.now() - disconnectedSince > LONG_DISCONNECT_MS;
@@ -327,9 +375,11 @@
   }
 
   function setConnState(state) {
+    const online = state === 'connected';
+    const changed = window.LinkFlowServerOnline !== online;
     currentConnState = state;
-    window.LinkFlowServerOnline = state === 'connected';
-    window.LinkFlowDownloads?.apply();
+    window.LinkFlowServerOnline = online;
+    if (changed) window.LinkFlowDownloads?.apply();
     statusDot.classList.remove('online', 'retrying', 'unpaired');
     if (state === 'connected') statusDot.classList.add('online');
     else if (state === 'retrying') statusDot.classList.add('retrying');
@@ -346,9 +396,12 @@
 
     const socket = ws = new WebSocket(wsUrl);
     textReceipts = null;
+    uploadReceipts = false;
+    let opened = false;
 
     socket.onopen = () => {
       if (socket !== ws) return;
+      opened = true;
       disconnectedSince = 0;
       reconnectAttempts = 0;
       setConnState('connected');
@@ -365,7 +418,7 @@
       }
     };
 
-    socket.onclose = () => {
+    socket.onclose = async () => {
       if (socket !== ws) return;
       interruptTextSend();
       if (authToken || isHost) {
@@ -373,10 +426,23 @@
         setConnState('retrying');
       } else {
         setConnState('unpaired');
+        return;
       }
       clearTimeout(reconnectTimer);
       // A hidden page does not retry: resumeSync reconnects as soon as it becomes visible again.
       if (document.visibilityState === 'hidden') return;
+      if (!opened && !isHost) {
+        // WebSocket errors do not expose the HTTP handshake status.
+        try {
+          const response = await apiFetch('/api/messages?receive_cursor=1', { signal: AbortSignal.timeout(3000) });
+          if (socket !== ws) return;
+          if (response.status === 401) {
+            setConnState('unpaired');
+            return;
+          }
+        } catch (_) { /* The reconnect schedule covers a temporarily unreachable PC. */ }
+      }
+      if (socket !== ws || document.visibilityState === 'hidden') return;
       const delay = RECONNECT_DELAYS_MS[Math.min(reconnectAttempts, RECONNECT_DELAYS_MS.length - 1)];
       reconnectAttempts++;
       reconnectTimer = setTimeout(connectWebSocket, delay);
@@ -404,14 +470,32 @@
       deferredLiveEvents.push(data);
       return;
     }
-    if (data.type === 'peer_connected') {
-      if (isHost) qrModal.classList.remove('open');
+    if (data.type === 'peer_connected' || data.type === 'peers_changed') {
+      if (typeof data.online_devices === 'number') onlineDevices = data.online_devices;
+      updateStatusText();
+      // Pairing succeeded: leave the QR code and, when it was opened from settings, the settings window
+      // as well, so the timeline is visible again without a manual close.
+      if (isHost && data.type === 'peer_connected') {
+        const fromSettings = qrOpenedFromSettings;
+        closeQrCode();
+        if (fromSettings && settingsModal.classList.contains('open')) hideSettings();
+      }
+      return;
+    }
+    if (data.type === 'network_changed') {
+      wifiName = '';
+      updatePairingAddress(data);
+      return;
+    }
+    if (data.type === 'file_receive_finished') {
+      document.getElementById(`msg-${data.transfer_id}`)?.remove();
       return;
     }
     if (data.type === 'file_receiving') {
-      if (!isHost) return;
+      if (!isHost || searchInput.value.trim() ||
+          (currentViewMonth && getLocalMonthString(data.message.timestamp) !== currentViewMonth)) return;
       let row = document.getElementById(`msg-${data.message.id}`);
-      if (!row) { appendMessageToUI(data.message); row = document.getElementById(`msg-${data.message.id}`); }
+      if (!row) row = appendMessageToUI(data.message, nearTimelineBottom());
       const card = row.querySelector('.file-card');
       card.classList.toggle('download-active', data.status === 'running');
       card.classList.toggle('download-failed', data.status === 'failed');
@@ -423,30 +507,30 @@
     }
     if (data.type === 'connected') {
       textReceipts = data.text_receipts === true;
-      lanIp = data.lan_ip || location.hostname;
-      port = data.port || location.port;
+      uploadReceipts = data.upload_receipts === true;
+      onlineDevices = data.online_devices ?? 0;
+      updatePairingAddress(data);
       autoClipboard = data.auto_clipboard;
       if (typeof data.is_host === 'boolean') {
         const oldIsHost = isHost;
         isHost = data.is_host;
-        if (oldIsHost !== isHost && allMessages.length > 0) {
-          renderMessages(allMessages);
-        }
+        if (oldIsHost !== isHost) renderCurrentMessages();
         applyHostCapabilities();
         setConnState('connected');
       }
     } else if (data.type === 'new_message') {
       if (data.transfer_id) document.getElementById(`msg-${data.transfer_id}`)?.remove();
       const msg = data.message;
+      if (allMessages.some(m => m.id === msg.id)) return;
       const msgMonth = getLocalMonthString(msg.timestamp);
-      if (monthCounts[msgMonth] !== undefined && !allMessages.some(m => m.id === msg.id)) monthCounts[msgMonth]++;
-      if (isHost && msg.msg_type !== 'text') showToast(`已接收：${msg.file_name}`);
+      if (monthCounts[msgMonth] !== undefined) monthCounts[msgMonth]++;
+      if (isHost && msg.msg_type !== 'text' && msg.sender !== 'pc') showToast(`已接收：${msg.file_name}`);
       if (window.LinkFlowAndroid && msg.msg_type !== 'text' && msg.sender === 'pc') window.location.href = 'linkflow://receive';
       if (currentViewMonth) {
         if (msgMonth === currentViewMonth) {
           if (searchInput.value.trim()) {
-            if (!allMessages.some(m => m.id === msg.id)) allMessages.push(msg);
-            searchInput.dispatchEvent(new Event('input'));
+            allMessages.push(msg);
+            scheduleSearch(true);
           } else appendLiveMessage(msg);
           updateHistoryBannerCount();
         } else {
@@ -454,8 +538,8 @@
         }
       } else {
         if (searchInput.value.trim()) {
-          if (!allMessages.some(m => m.id === msg.id)) allMessages.push(msg);
-          searchInput.dispatchEvent(new Event('input'));
+          allMessages.push(msg);
+          scheduleSearch(true);
         } else appendLiveMessage(msg);
       }
     } else if (data.type === 'message_deleted') {
@@ -465,6 +549,7 @@
       const row = document.getElementById(`msg-${data.id}`);
       if (row) row.remove();
       allMessages = allMessages.filter(m => m.id !== data.id);
+      if (searchResults) searchResults = searchResults.filter(m => m.id !== data.id);
       if (currentViewMonth) {
         if (deleted) updateHistoryBannerCount();
         else refreshMonthsList().then(updateHistoryBannerCount);
@@ -474,6 +559,11 @@
       cancelTimelineRequests();
       chatHistory.innerHTML = '';
       allMessages = [];
+      if (searchInput.value.trim()) {
+        searchResults = [];
+        searchSeq++;
+        clearTimeout(searchTimer);
+      }
       monthCounts = {};
       hasMoreOlder = false;
       if (currentViewMonth) exitHistoryMode();
@@ -486,73 +576,104 @@
   }
 
   // 4. REST API & Initial Load
+  async function readTimelineJson(url, signal) {
+    const response = await apiFetch(url, { signal });
+    if (!response.ok) {
+      const error = new Error(`LinkFlow request failed (${response.status})`);
+      error.status = response.status;
+      throw error;
+    }
+    const data = await response.json();
+    if (data.status !== 'ok') throw new Error(data.error || 'Invalid LinkFlow response');
+    return data;
+  }
+
+  async function fetchLoadedWindow(month, oldest, count, signal) {
+    const limit = Math.min(500, Math.max(PAGE_SIZE, count));
+    const monthArg = month ? `&month=${encodeURIComponent(month)}` : '';
+    const pages = [];
+    let cursor = '';
+    let more;
+    do {
+      const { messages } = await readTimelineJson(`/api/messages?limit=${limit}${monthArg}${cursor}`, signal);
+      pages.push(messages);
+      more = messages.length === limit;
+      const first = messages[0];
+      // Continue through the previously loaded range even if more than one page arrived offline.
+      if (!more || !oldest || first.timestamp < oldest.timestamp ||
+          (first.timestamp === oldest.timestamp && first.id <= oldest.id)) break;
+      cursor = `&before_ts=${encodeURIComponent(first.timestamp)}&before_id=${encodeURIComponent(first.id)}`;
+    } while (more);
+    return { messages: pages.reverse().flat(), more };
+  }
+
   async function loadInitialData() {
     if (liveSyncRunning) return;
     liveSyncRunning = true;
+    olderController?.abort();
+    olderController = null;
+    loadingOlder = false;
+    const socket = ws;
     const seq = timelineSeq;
+    const querySeq = searchSeq;
+    const keyword = searchInput.value.trim();
+    const month = currentViewMonth;
     try {
-      const [msgRes, infoRes] = await Promise.all([
-        apiFetch(`/api/messages?limit=${PAGE_SIZE}`, { signal: AbortSignal.timeout(15000) }),
-        apiFetch('/api/system/info', { signal: AbortSignal.timeout(15000) })
+      const signal = AbortSignal.timeout(15000);
+      const [timeline, infoData, matches] = await Promise.all([
+        fetchLoadedWindow(month, allMessages[0], allMessages.length, signal),
+        readTimelineJson('/api/system/info', signal),
+        keyword ? fetchSearchResults(keyword, month, signal) : null,
       ]);
+      if (socket !== ws) return;
 
-      if (msgRes.status === 401 || infoRes.status === 401) {
-        setConnState('unpaired');
-        return;
+      autoClipboard = infoData.auto_clipboard;
+      maxUploadBytes = infoData.max_upload_bytes || maxUploadBytes;
+      hostName = infoData.host_name || '';
+      hostKind = infoData.host_kind || '';
+      wifiName = infoData.wifi_name || '';
+      if (infoData.pairing_token) pairingToken = infoData.pairing_token;
+      updatePairingAddress(infoData);
+      if (appVersionText && (window.LinkFlowAppVersion || infoData.version)) {
+        appVersionText.textContent = `LinkFlow v${window.LinkFlowAppVersion || infoData.version}`;
       }
-
-      const msgData = await msgRes.json();
-      if (seq === timelineSeq && msgData.status === 'ok' && !currentViewMonth && !searchInput.value.trim()) {
-        applyLiveMessages(msgData.messages);
-      }
-
-      const infoData = await infoRes.json();
-      if (infoData.status === 'ok') {
-        lanIp = infoData.lan_ip;
-        allIps = infoData.all_ips || [lanIp];
-        port = infoData.port;
-        autoClipboard = infoData.auto_clipboard;
-        maxUploadBytes = infoData.max_upload_bytes || maxUploadBytes;
-        hostName = infoData.host_name || '';
-        wifiName = infoData.wifi_name || '';
-        updateQrHint();
-        hostKind = infoData.host_kind || '';
-        if (infoData.pairing_token) pairingToken = infoData.pairing_token;
-        if (appVersionText && (window.LinkFlowAppVersion || infoData.version)) {
-          appVersionText.textContent = `LinkFlow v${window.LinkFlowAppVersion || infoData.version}`;
+      const oldIsHost = isHost;
+      if (typeof infoData.is_host === 'boolean') isHost = infoData.is_host;
+      applyHostCapabilities();
+      refreshDeviceNameText();
+      updateStorageStats(infoData.stats);
+      if (seq === timelineSeq && !loadingView) {
+        allMessages = timeline.messages;
+        hasMoreOlder = timeline.more;
+        if (matches && querySeq === searchSeq) searchResults = matches;
+        renderCurrentMessages(oldIsHost === isHost);
+        if (month) {
+          refreshMonthsList().then(() => {
+            if (currentViewMonth === month) { renderMonthNav(month); updateHistoryBannerCount(); }
+          });
         }
-        if (typeof infoData.is_host === 'boolean') {
-          const oldIsHost = isHost;
-          isHost = infoData.is_host;
-          if (oldIsHost !== isHost && allMessages.length > 0) {
-            renderMessages(allMessages);
-          }
-          applyHostCapabilities();
-        }
-        refreshDeviceNameText();
-        updateStorageStats(infoData.stats);
-        setupIpSelector();
       }
-      fillIfShort();
       if (window.LinkFlowAndroid) window.location.href = 'linkflow://receive';
     } catch (e) {
-      console.error('Failed to load initial data', e);
+      if (socket === ws && e.status === 401) setConnState('unpaired');
+      else if (socket === ws) console.error('Failed to sync the timeline', e);
     } finally {
       liveSyncRunning = false;
       const events = deferredLiveEvents;
       deferredLiveEvents = [];
       events.forEach(handleIncomingWS);
+      if (socket !== ws && ws?.readyState === WebSocket.OPEN) loadInitialData();
+      else fillIfShort();
     }
   }
 
   function resumeSync() {
     if (document.visibilityState === 'hidden') return;
+    if (ws?.readyState === WebSocket.CONNECTING) return;
     // A suspended WebView may retain an OPEN socket which is no longer alive.
     if (ws) { interruptTextSend(); ws.onclose = null; ws.close(); ws = null; }
     reconnectAttempts = 0;
     connectWebSocket();
-    if (searchInput.value.trim()) searchInput.dispatchEvent(new Event('input'));
-    else if (currentViewMonth) selectMonth(currentViewMonth);
   }
   document.addEventListener('visibilitychange', resumeSync);
   window.addEventListener('online', resumeSync);
@@ -576,7 +697,7 @@
 
   // Prepends the next older page, keeping the viewport where it was.
   async function loadOlderMessages() {
-    if (loadingOlder || loadingView || searchInput.value.trim() || !hasMoreOlder || allMessages.length === 0) return false;
+    if (liveSyncRunning || loadingOlder || loadingView || searchInput.value.trim() || !hasMoreOlder || allMessages.length === 0) return false;
     loadingOlder = true;
     const seq = timelineSeq;
     const controller = olderController = new AbortController();
@@ -585,7 +706,7 @@
       const monthArg = currentViewMonth ? `&month=${encodeURIComponent(currentViewMonth)}` : '';
       const res = await apiFetch(`/api/messages?limit=${PAGE_SIZE}&before_ts=${encodeURIComponent(first.timestamp)}&before_id=${encodeURIComponent(first.id)}${monthArg}`, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]) });
       const data = await res.json();
-      if (seq !== timelineSeq || data.status !== 'ok') return false;
+      if (controller.signal.aborted || seq !== timelineSeq || data.status !== 'ok') return false;
       const page = data.messages || [];
       const ids = new Set(allMessages.map(m => m.id));
       const older = page.filter(m => !ids.has(m.id));
@@ -663,8 +784,13 @@
   }
 
   // Live-appended messages need a date divider too when the day changes
+  function nearTimelineBottom() {
+    return chatHistory.scrollHeight - chatHistory.clientHeight - chatHistory.scrollTop <= 80;
+  }
+
   function appendLiveMessage(msg) {
     if (allMessages.some(existing => existing.id === msg.id)) return;
+    const follow = nearTimelineBottom();
     const prev = allMessages[allMessages.length - 1];
     allMessages.push(msg);
     if (!prev || new Date(prev.timestamp).toDateString() !== new Date(msg.timestamp).toDateString()) {
@@ -674,37 +800,70 @@
       divider.textContent = formatDateHeader(msg.timestamp);
       chatHistory.appendChild(divider);
     }
-    appendMessageToUI(msg, true);
+    appendMessageToUI(msg, follow);
   }
 
-  function renderMessages(messages, keepScroll = false) {
-    const prevHeight = chatHistory.scrollHeight;
-    const prevTop = chatHistory.scrollTop;
-    chatHistory.innerHTML = '';
-    let lastDate = '';
-    if (messages === allMessages) updateTopHint();
+  function renderCurrentMessages(reuseRows = false) {
+    renderMessages(searchResults ?? allMessages, true, reuseRows);
+  }
 
-    messages.forEach(msg => {
+  function renderMessages(messages, keepScroll = false, reuseRows = false) {
+    const prevTop = chatHistory.scrollTop;
+    const follow = !keepScroll || nearTimelineBottom();
+    const viewportTop = chatHistory.getBoundingClientRect().top;
+    const children = Array.from(chatHistory.children);
+    const anchor = follow ? null : children.find(row => row.id.startsWith('msg-')
+      && row.getBoundingClientRect().bottom > viewportTop);
+    const offset = anchor ? anchor.getBoundingClientRect().top - viewportTop : 0;
+    const rows = new Map();
+    const dates = new Map();
+    if (reuseRows) {
+      for (const node of children) {
+        if (node.id.startsWith('msg-')) rows.set(node.id, node);
+        else if (node.dataset.timestamp) dates.set(new Date(Number(node.dataset.timestamp)).toDateString(), node);
+      }
+    }
+    const buffer = document.createDocumentFragment();
+    const desired = [];
+    let lastDate = '';
+
+    for (const msg of messages) {
       const day = new Date(msg.timestamp).toDateString();
       if (day !== lastDate) {
-        const divider = document.createElement('div');
-        divider.className = 'timeline-date-divider';
-        divider.dataset.timestamp = String(msg.timestamp);
-        divider.textContent = formatDateHeader(msg.timestamp);
-        chatHistory.appendChild(divider);
+        let divider = dates.get(day);
+        if (!divider) {
+          divider = document.createElement('div');
+          divider.className = 'timeline-date-divider';
+          divider.dataset.timestamp = String(msg.timestamp);
+          divider.textContent = formatDateHeader(msg.timestamp);
+        }
+        desired.push(divider);
         lastDate = day;
       }
-      appendMessageToUI(msg, false);
-    });
-
-    if (keepScroll) {
-      // #chat-history has scroll-behavior: smooth; restoring the position must not animate
-      chatHistory.scrollTo({ top: prevTop + chatHistory.scrollHeight - prevHeight, behavior: 'instant' });
-    } else {
-      // Jump, don't animate: a smooth scroll starting at the top would trip the
-      // "load older messages" handler and get cancelled halfway.
-      chatHistory.scrollTo({ top: chatHistory.scrollHeight, behavior: 'instant' });
+      desired.push(rows.get(`msg-${msg.id}`) || appendMessageToUI(msg, false, buffer));
     }
+    if (reuseRows && !searchInput.value.trim()) {
+      desired.push(...children.filter(row => row.id.startsWith('msg-transfer-')));
+    }
+    if (reuseRows) {
+      const retained = new Set(desired);
+      for (const node of children) if (!retained.has(node)) node.remove();
+      let next = chatHistory.firstElementChild;
+      for (const node of desired) {
+        if (node !== next) chatHistory.insertBefore(node, next);
+        next = node.nextElementSibling;
+      }
+    } else {
+      desired.forEach(node => buffer.appendChild(node));
+      chatHistory.replaceChildren(buffer);
+    }
+    if (messages === allMessages) updateTopHint();
+    const replacement = anchor && document.getElementById(anchor.id);
+    let top = follow ? chatHistory.scrollHeight : prevTop;
+    if (replacement && !follow) {
+      top = chatHistory.scrollTop + replacement.getBoundingClientRect().top - viewportTop - offset;
+    }
+    chatHistory.scrollTo({ top, behavior: 'instant' });
   }
 
   function updateTopHint() {
@@ -979,6 +1138,7 @@
     if (autoScroll) {
       scrollToBottom();
     }
+    return row;
   }
 
   const sheetIcon = (name) => window.LinkFlowIcons.svg(name, 22);
@@ -1058,6 +1218,10 @@
     if (pendingText?.timer != null) finishTextSend(pendingText.id, false);
   }
 
+  function requestIdentifier() {
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+  }
+
   function sendTextMessage() {
     const draft = messageInput.value;
     const text = draft.trim();
@@ -1074,8 +1238,7 @@
 
     const sender = currentDevice();
     const device = getDeviceName();
-    const id = pendingText?.text === text && pendingText.sender === sender ? pendingText.id
-      : Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+    const id = pendingText?.text === text && pendingText.sender === sender ? pendingText.id : requestIdentifier();
     pendingText = { id, text, draft, sender, device, revision: draftRevision, timer: null };
     try {
       ws.send(JSON.stringify({
@@ -1129,58 +1292,141 @@
 
   async function uploadFiles(files) {
     const fileList = Array.from(files || []);
-    if (fileList.length === 0) return;
-
-    const total = fileList.length;
-    let successCount = 0;
-
-    for (let i = 0; i < total; i++) {
-      const file = fileList[i];
+    if (!fileList.length) return;
+    uploadPanel.hidden = false;
+    for (const file of fileList) {
+      const row = document.createElement('li');
+      row.innerHTML = '<div class="upload-file"><span class="upload-name"></span><small class="upload-status"></small><progress max="100"></progress></div><button type="button" class="upload-retry" hidden></button>';
+      const name = row.querySelector('.upload-name');
+      name.textContent = name.title = file.name;
+      const job = {
+        file, id: requestIdentifier(), row, state: 'queued', percent: null, error: '', retryable: false,
+        label: row.querySelector('.upload-status'), progress: row.querySelector('progress'), retry: row.querySelector('button'),
+      };
+      job.progress.setAttribute('aria-label', file.name);
+      job.retry.addEventListener('click', () => {
+        if (job.state !== 'failed' || !job.retryable) return;
+        job.state = 'queued';
+        job.percent = null;
+        pendingUploads.push(job);
+        renderUploadRow(job);
+        drainUploads();
+      });
       if (file.size > maxUploadBytes) {
-        showToast(`${file.name} 超过 ${formatFileSize(maxUploadBytes)} 上传上限`, true);
-        continue;
-      }
-      if (total > 1) {
-        showToast(`正在传输 (${i + 1}/${total}): ${file.name}...`);
+        job.state = 'failed';
+        const limit = formatFileSize(maxUploadBytes);
+        job.error = uploadText('超过 ' + limit + ' 上传上限', 'Exceeds the ' + limit + ' limit');
+        job.file = null;
       } else {
-        showToast(`正在传输: ${file.name}...`);
+        pendingUploads.push(job);
       }
+      uploadJobs.push(job);
+      uploadList.appendChild(row);
+      renderUploadRow(job);
+    }
+    await drainUploads();
+  }
 
-      const formData = new FormData();
-      formData.append('sender', currentDevice());
-      formData.append('device', getDeviceName());
-      formData.append('kind', deviceKind());
-      formData.append('file', file);
+  const uploadPanel = document.getElementById('upload-panel');
+  const uploadList = document.getElementById('upload-list');
+  const closeUploads = document.getElementById('close-uploads');
+  const uploadJobs = [];
+  const pendingUploads = [];
+  let uploadRunning = false;
+  const uploadText = (zh, en) => window.LinkFlowI18N?.isEn() ? en : zh;
 
-      try {
-        const res = await apiFetch('/api/upload', {
-          method: 'POST',
-          headers: { 'X-LinkFlow-File-Size': String(file.size) },
-          body: formData
-        });
-        const result = await res.json();
-        if (result.status === 'ok') {
-          successCount++;
-          if (total === 1) {
-            showToast('传输成功');
-          }
+  function renderUploadRow(job) {
+    const percent = job.percent == null ? '…' : ' ' + job.percent + '%';
+    job.label.textContent = {
+      queued: uploadText('等待发送', 'Queued'),
+      sending: uploadText('发送中' + percent, 'Sending' + percent),
+      saving: uploadText('电脑正在保存…', 'Saving on PC…'),
+      saved: uploadText('已保存到电脑', 'Saved on PC'),
+      failed: job.error,
+    }[job.state];
+    job.row.classList.toggle('upload-failed', job.state === 'failed');
+    job.retry.textContent = uploadText('重试', 'Retry');
+    job.retry.hidden = job.state !== 'failed' || !job.retryable;
+    job.progress.hidden = job.state !== 'sending' && job.state !== 'saving';
+    if (job.percent == null) job.progress.removeAttribute('value');
+    else job.progress.value = job.percent;
+  }
+
+  closeUploads.addEventListener('click', () => {
+    uploadPanel.hidden = true;
+    uploadList.replaceChildren();
+    uploadJobs.length = 0;
+    sendBtn.focus();
+  });
+
+  function sendUpload(job) {
+    const form = new FormData();
+    form.append('device', getDeviceName());
+    form.append('kind', deviceKind());
+    form.append('file', job.file);
+    const canConfirmRetry = uploadReceipts;
+    return new Promise((resolve, reject) => {
+      const request = new XMLHttpRequest();
+      const uncertain = () => reject({
+        message: uploadText('未确认保存结果，请检查连接与记录。', 'Save not confirmed. Check the connection and timeline.'),
+        retryable: canConfirmRetry,
+      });
+      request.upload.addEventListener('progress', event => {
+        if (!event.lengthComputable || !event.total) return;
+        job.percent = Math.min(100, Math.floor(event.loaded * 100 / event.total));
+        renderUploadRow(job);
+      });
+      request.upload.addEventListener('load', () => {
+        job.state = 'saving';
+        job.percent = null;
+        renderUploadRow(job);
+      });
+      request.onload = () => {
+        const result = request.response;
+        if (request.status >= 200 && request.status < 300) {
+          if (result?.status === 'ok') resolve(result);
+          else uncertain();
         } else {
-          showToast(`上传失败 (${file.name}): ${result.error || '未知错误'}`, true);
+          reject({
+            message: result?.error || uploadText('发送失败，请重试。', 'Send failed. Try again.'),
+            retryable: canConfirmRetry || (request.status >= 400 && request.status < 500),
+          });
         }
-      } catch (err) {
-        console.error('Upload error', err);
-        showToast(`传输失败 (${file.name})，请检查网络`, true);
-      }
-    }
+      };
+      request.onerror = request.onabort = uncertain;
+      request.open('POST', '/api/upload');
+      request.responseType = 'json';
+      if (authToken) request.setRequestHeader('X-LinkFlow-Token', authToken);
+      request.setRequestHeader('X-LinkFlow-File-Size', String(job.file.size));
+      request.setRequestHeader('X-LinkFlow-Upload-Id', job.id);
+      request.send(form);
+    });
+  }
 
-    if (total > 1) {
-      if (successCount === total) {
-        showToast(`全部传输成功 (共 ${total} 个文件)`);
-      } else {
-        showToast(`传输完成: 成功 ${successCount}/${total} 个文件`);
+  async function drainUploads() {
+    if (uploadRunning) return;
+    uploadRunning = closeUploads.disabled = true;
+    try {
+      for (let job; (job = pendingUploads.shift());) {
+        job.state = 'sending';
+        renderUploadRow(job);
+        try {
+          const result = await sendUpload(job);
+          job.state = 'saved';
+          job.file = null;
+          if (result.message && ws?.readyState !== WebSocket.OPEN) {
+            handleIncomingWS({ type: 'new_message', message: result.message });
+          }
+        } catch (error) {
+          job.state = 'failed';
+          job.error = error.message;
+          job.retryable = error.retryable ?? true;
+        }
+        renderUploadRow(job);
       }
+    } finally {
+      uploadRunning = closeUploads.disabled = false;
     }
-    if (successCount > 0) loadInitialData();
   }
 
   // File pickers
@@ -1469,32 +1715,43 @@
   }
 
   // 9. QR Code Modal
-  function setupIpSelector() {
-    if (!ipSelect || !ipSwitchBox) return;
-    if (allIps.length > 1) {
-      ipSwitchBox.style.display = 'block';
-      ipSelect.innerHTML = '';
-      allIps.forEach(ip => {
-        const opt = document.createElement('option');
-        opt.value = ip;
-        opt.textContent = ip + (ip === lanIp ? ' (推荐 Wi-Fi)' : '');
-        if (ip === lanIp) opt.selected = true;
-        ipSelect.appendChild(opt);
-      });
-      ipSelect.onchange = () => {
-        renderQrCode(ipSelect.value);
-      };
-    } else {
-      ipSwitchBox.style.display = 'none';
-    }
+  function updatePairingAddress(data) {
+    const nextIp = data.lan_ip || lanIp;
+    allIps = data.all_ips || (nextIp === lanIp && allIps.length ? allIps : [nextIp]);
+    lanIp = nextIp;
+    port = data.port || port;
+    setupIpSelector();
+    updateQrHint();
+    if (qrModal.classList.contains('open')) renderQrCode(ipSelect.value || lanIp);
   }
 
+  function setupIpSelector() {
+    if (!ipSelect || !ipSwitchBox) return;
+    const selected = allIps.includes(ipSelect.value) ? ipSelect.value : lanIp;
+    ipSwitchBox.style.display = allIps.length > 1 ? 'block' : 'none';
+    ipSelect.replaceChildren(...allIps.map(ip => {
+      const option = document.createElement('option');
+      option.value = ip;
+      option.textContent = ip === lanIp ? ip + (window.LinkFlowI18N?.isEn() ? ' (Preferred)' : '（推荐）') : ip;
+      return option;
+    }));
+    ipSelect.value = selected;
+  }
+  ipSelect.addEventListener('change', () => renderQrCode(ipSelect.value));
+
   function renderQrCode(ip) {
+    const container = document.getElementById('qr-canvas-container');
+    container.replaceChildren();
+    const available = ip !== '127.0.0.1';
+    copyUrlBtn.disabled = !available;
+    if (!available) {
+      qrUrlText.textContent = '';
+      container.textContent = window.LinkFlowI18N?.isEn() ? 'No LAN address is available.' : '当前没有可供其他设备连接的局域网地址。';
+      return;
+    }
     const tokenQuery = pairingToken ? `?token=${encodeURIComponent(pairingToken)}` : '';
     const targetUrl = `http://${ip}:${port}/${tokenQuery}`;
     qrUrlText.textContent = targetUrl;
-    const container = document.getElementById('qr-canvas-container');
-    container.innerHTML = '';
     try {
       if (window.QRCode) {
         new QRCode(container, {
@@ -1511,36 +1768,44 @@
     }
   }
 
-  async function showQrModal() {
+  async function showQrModal(event) {
+    const trigger = (event?.currentTarget && typeof event.currentTarget.closest === 'function' ? event.currentTarget : null) || document.activeElement;
+    const fromSettings = !!(trigger?.closest?.('#settings-modal') || settingsModal.classList.contains('open'));
     if (!isHost) {
       if (window.LinkFlowAndroid) { window.location.href = 'linkflow://manage'; return; }
       document.getElementById('connection-server').textContent = '当前电脑：' + (hostName ? hostName + ' · ' : '') + location.host;
-      document.getElementById('connection-modal').classList.add('open');
+      showDialog(document.getElementById('connection-modal'), document.getElementById('close-connection-modal'), trigger);
       return;
     }
-    if (!pairingToken) {
-      try {
-        const res = await apiFetch('/api/system/info');
-        const data = await res.json();
-        pairingToken = data.pairing_token || '';
-      } catch (err) {
-        console.error('Failed to load pairing token', err);
-      }
+    try {
+      const data = await readTimelineJson('/api/system/info', AbortSignal.timeout(5000));
+      pairingToken = data.pairing_token || '';
+      wifiName = data.wifi_name || '';
+      updatePairingAddress(data);
+    } catch (err) {
+      console.error('Failed to refresh the pairing address', err);
     }
     if (!pairingToken) {
       showToast('无法生成安全配对链接，请重启 LinkFlow 后重试', true);
       return;
     }
-    qrModal.classList.add('open');
+    if (fromSettings && !settingsModal.classList.contains('open')) return;
+    qrOpenedFromSettings = fromSettings;
+    showDialog(qrModal, closeQrModal, trigger);
     renderQrCode(ipSelect && ipSelect.value ? ipSelect.value : lanIp);
   }
 
-  document.getElementById('close-connection-modal').addEventListener('click', () => document.getElementById('connection-modal').classList.remove('open'));
+  function closeQrCode() {
+    if (qrModal.classList.contains('open')) hideDialog(qrModal);
+    qrOpenedFromSettings = false;
+  }
+
+  document.getElementById('close-connection-modal').addEventListener('click', () => hideDialog(document.getElementById('connection-modal')));
   document.getElementById('reconnect-btn').addEventListener('click', () => {
-    document.getElementById('connection-modal').classList.remove('open');
+    hideDialog(document.getElementById('connection-modal'));
     resumeSync();
   });
-  closeQrModal.addEventListener('click', () => qrModal.classList.remove('open'));
+  closeQrModal.addEventListener('click', closeQrCode);
 
   // The copy button is an icon; it turns into a check mark for a moment after copying.
   const QR_COPY_SVG = copyUrlBtn.innerHTML;
@@ -1556,10 +1821,15 @@
   // With the Wi-Fi name known the hint says which network to join; otherwise the generic wording stays.
   function updateQrHint() {
     const hint = document.getElementById('qr-hint');
-    if (!hint || !wifiName) return;
+    if (!hint) return;
+    const english = window.LinkFlowI18N?.isEn();
+    if (!wifiName) {
+      hint.textContent = english ? 'Connect both devices to the same Wi-Fi network.' : '请确保设备与电脑连接同一个 Wi-Fi 网络。';
+      return;
+    }
     const name = document.createElement('strong');
     name.textContent = wifiName;
-    hint.replaceChildren('请确保设备也连接至 Wi-Fi 网络：', name, '。');
+    hint.replaceChildren(english ? 'Connect this device to ' : '请确保设备也连接至 Wi-Fi 网络：', name, english ? '.' : '。');
   }
 
   // 10. Month Browsing (toolbar)
@@ -1734,6 +2004,7 @@
   // Switching between live view and a month drops the old query (its results are gone)
   function resetSearchText() {
     searchInput.value = '';
+    searchResults = null;
     searchSeq++;
     clearTimeout(searchTimer);
     updateViewTitle();
@@ -1741,12 +2012,13 @@
 
   // Close modals on clicking outside mask
   window.addEventListener('click', (e) => {
-    if (qrModal && e.target === qrModal) qrModal.classList.remove('open');
+    if (qrModal && e.target === qrModal) closeQrCode();
     if (settingsModal && e.target === settingsModal) hideSettings();
   });
 
   // 11. Settings Modal
   openSettingsBtn.addEventListener('click', async () => {
+    showSettings();
     try {
       const res = await apiFetch('/api/system/info');
       const data = await res.json();
@@ -1754,20 +2026,17 @@
         updateStorageStats(data.stats);
       }
     } catch (e) {}
-    showSettings();
   });
 
   closeSettingsModal.addEventListener('click', hideSettings);
 
   const helpModal = document.getElementById('help-modal');
   function closeHelp() {
-    helpModal.classList.remove('open');
-    document.getElementById('open-help-btn').focus({ preventScroll: true });
+    hideDialog(helpModal);
   }
   document.getElementById('open-help-btn').addEventListener('click', () => {
-    helpModal.classList.add('open');
+    showDialog(helpModal, document.getElementById('close-help-modal'));
     helpModal.querySelector('.help-content').scrollTop = 0;
-    document.getElementById('close-help-modal').focus();
   });
   document.getElementById('close-help-modal').addEventListener('click', closeHelp);
 
@@ -1780,7 +2049,7 @@
 
   function closeClearConfirm() {
     clearInterval(clearCountdown);
-    clearConfirmModal.classList.remove('open');
+    hideDialog(clearConfirmModal);
   }
 
   clearAllBtn.addEventListener('click', () => {
@@ -1806,8 +2075,7 @@
       clearConfirmOk.textContent = curEn ? 'Clear' : '清空';
       clearConfirmOk.disabled = false;
     }, 1000);
-    clearConfirmModal.classList.add('open');
-    clearConfirmCancel.focus();
+    showDialog(clearConfirmModal, clearConfirmCancel);
   });
 
   clearConfirmCancel.addEventListener('click', closeClearConfirm);
@@ -2154,9 +2422,7 @@
   function closeSearch() {
     cancelTimelineRequests();
     setSearchBarOpen(false);
-    searchInput.value = '';
-    searchSeq++;
-    clearTimeout(searchTimer);
+    resetSearchText();
     renderMessages(allMessages);
     updateToolbarState();
   }
@@ -2242,7 +2508,9 @@
     for (const id of ['qr-modal', 'connection-modal', 'settings-modal']) {
       const el = document.getElementById(id);
       if (el && el.classList.contains('open')) {
-        if (el === settingsModal) hideSettings(); else el.classList.remove('open');
+        if (el === settingsModal) hideSettings();
+        else if (el === qrModal) closeQrCode();
+        else hideDialog(el);
         return true;
       }
     }
@@ -2262,27 +2530,37 @@
   // Typing in the search box updates the view title on every platform.
   searchInput.addEventListener('input', updateViewTitle);
 
-  // Search runs on the server so it covers records that are not loaded in the timeline
-  searchInput.addEventListener('input', (e) => {
-    cancelTimelineRequests();
-    const keyword = e.target.value.trim();
+  async function fetchSearchResults(keyword, month, signal) {
+    const monthArg = month ? `&month=${encodeURIComponent(month)}` : '';
+    const data = await readTimelineJson(`/api/messages?search=${encodeURIComponent(keyword)}&limit=${SEARCH_LIMIT}${monthArg}`, signal);
+    return data.messages;
+  }
+
+  // Search runs on the server so it covers records that are not loaded in the timeline.
+  function scheduleSearch(keepScroll = false) {
+    const keyword = searchInput.value.trim();
+    const month = currentViewMonth;
     const seq = ++searchSeq;
     clearTimeout(searchTimer);
     if (!keyword) {
+      searchResults = null;
       renderMessages(allMessages);
       return;
     }
     searchTimer = setTimeout(async () => {
       try {
-        const monthArg = currentViewMonth ? `&month=${encodeURIComponent(currentViewMonth)}` : '';
-        const res = await apiFetch(`/api/messages?search=${encodeURIComponent(keyword)}&limit=${SEARCH_LIMIT}${monthArg}`);
-        const data = await res.json();
-        if (seq !== searchSeq || data.status !== 'ok') return;
-        renderMessages(data.messages || []);
+        const matches = await fetchSearchResults(keyword, month, AbortSignal.timeout(15000));
+        if (seq !== searchSeq || month !== currentViewMonth) return;
+        searchResults = matches;
+        renderMessages(matches, keepScroll, keepScroll);
       } catch (err) {
         console.error('Search failed', err);
       }
     }, 250);
+  }
+  searchInput.addEventListener('input', () => {
+    cancelTimelineRequests();
+    scheduleSearch();
   });
 
   // 14. Toast helper
@@ -2532,8 +2810,16 @@
       { icon: 'image', label: '图片 / 视频', run: () => mediaInput.click() },
       { icon: 'file', label: '任意文件', run: () => fileInput.click() }
     ], true);
-    window.LinkFlowSendMode = () => chatInputBox.classList.toggle('has-text', !!messageInput.value.trim());
+    window.LinkFlowSendMode = () => {
+      const hasText = !!messageInput.value.trim();
+      chatInputBox.classList.toggle('has-text', hasText);
+      const english = window.LinkFlowI18N?.isEn();
+      const label = hasText ? (english ? 'Send' : '发送') : (english ? 'Add attachments' : '添加附件');
+      sendBtn.setAttribute('aria-label', label);
+      sendBtn.title = label;
+    };
     messageInput.addEventListener('input', window.LinkFlowSendMode);
+    window.LinkFlowSendMode();
 
     // Menu: views and the connected computer.
     openSettingsBtn.addEventListener('click', () => { app.classList.remove('compact'); });
@@ -2576,12 +2862,6 @@
     if (typeof updateStatusText === 'function') updateStatusText();
     if (currentViewMonth && typeof renderMonthNav === 'function') renderMonthNav(currentViewMonth);
 
-    // Update timeline date dividers
-    document.querySelectorAll('.timeline-date-divider').forEach(div => {
-      const ts = div.dataset.timestamp;
-      if (ts) div.textContent = formatDateHeader(Number(ts));
-    });
-
     // Update message input placeholder
     if (messageInput) {
       const isEn = window.LinkFlowI18N && window.LinkFlowI18N.isEn();
@@ -2590,10 +2870,13 @@
         : (isEn ? 'Type a message, drag & drop, or paste files...' : '输入文字，或直接拖入 / 粘贴文件...');
     }
 
-    // Refresh messages and download state
-    if (allMessages.length > 0) {
-      renderMessages(allMessages, true);
-    }
+    // Re-render translated controls against the result set actually being viewed.
+    renderCurrentMessages();
+    updateQrHint();
+    window.LinkFlowSendMode?.();
+    document.getElementById('upload-title').textContent = uploadText('文件传输', 'File transfers');
+    closeUploads.textContent = uploadText('关闭', 'Close');
+    uploadJobs.forEach(renderUploadRow);
     if (window.LinkFlowDownloads && typeof window.LinkFlowDownloads.apply === 'function') {
       window.LinkFlowDownloads.apply();
     }

@@ -11,12 +11,14 @@ class FakeStorage {
   setItem(name, value) { this[name] = String(value); }
   removeItem(name) { delete this[name]; }
 }
-function load(storage) {
+function load(storage, cards = []) {
   const listeners = {};
+  const frames = [];
   const window = { LinkFlowIcons: { svg: () => '' } };
   const context = vm.createContext({
     window, localStorage: storage, location: { href: 'http://host/' }, URL,
-    document: { addEventListener: (type, listener) => { listeners[type] = listener; }, querySelectorAll: () => [] },
+    document: { addEventListener: (type, listener) => { listeners[type] = listener; }, querySelectorAll: () => cards },
+    requestAnimationFrame: callback => frames.push(callback),
   });
   vm.runInContext(source, context);
   const acknowledge = (url, downloadId) => {
@@ -24,7 +26,13 @@ function load(storage) {
     const card = { dataset: { fileUrl: url }, querySelector: () => null, classList: { add() {} } };
     listeners.click({ target: { closest: () => card } });
   };
-  return { acknowledge, seen: () => JSON.parse(storage.getItem('linkflow-received-seen') || '{}') };
+  return {
+    acknowledge,
+    progress: window.LinkFlowDownloadProgress,
+    apply: window.LinkFlowDownloads.apply,
+    flush: () => frames.splice(0).forEach(callback => callback()),
+    seen: () => JSON.parse(storage.getItem('linkflow-received-seen') || '{}'),
+  };
 }
 
 test('per-file seen keys from earlier versions move into one map', () => {
@@ -48,4 +56,32 @@ test('the seen map keeps the newest 1000 files', () => {
   assert.equal(Object.keys(seen).length, 1000);
   assert.equal(seen['http://host/files/0'], undefined);
   assert.equal(seen['http://host/files/new'], '5000');
+});
+
+test('a batch updates the affected original and thumbnail while leaving another card alone', () => {
+  function card(file, thumb) {
+    const label = { setAttribute() {}, removeAttribute() {} };
+    const variant = thumb && { href: thumb, dataset: {}, textContent: '压缩图' };
+    return {
+      dataset: { fileUrl: file },
+      label, variant,
+      matches: () => true,
+      classList: { toggle() {} },
+      style: { setProperty(_, value) { label.percent = value; } },
+      querySelector: selector => selector === '.download-status' ? label : { href: file },
+      querySelectorAll: () => variant ? [variant] : [],
+    };
+  }
+  const first = card('/files/a.png', '/thumbs/a.jpg');
+  const second = card('/files/b.png');
+  const page = load(new FakeStorage(), [first, second]);
+  page.apply();
+  second.label.percent = 'untouched';
+  page.progress({ status: 'running', url: '/files/a.png', percent: 20 });
+  page.progress({ status: 'running', url: '/files/a.png', percent: 60 });
+  page.progress({ status: 'complete', url: '/thumbs/a.jpg', percent: 100 });
+  page.flush();
+  assert.equal(first.label.percent, '60%');
+  assert.match(first.variant.textContent, /已接收$/);
+  assert.equal(second.label.percent, 'untouched');
 });

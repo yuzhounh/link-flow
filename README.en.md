@@ -17,9 +17,11 @@
 ## Highlights
 
 - **Instant Local Sync**: Share text, links, photos, videos, and arbitrary files across PC and smartphones over local Wi-Fi without cloud reliance.
-- **QR Code Pairing**: Instant connection via phone camera QR code scan or pairing link.
-- **Timeline Organization**: Browse past transfers by month, search file contents and names, drag-and-drop send.
-- **1-Click Bilingual Interface**: Instant language toggle in header actions and settings modal (`[L]` keyboard shortcut).
+- **QR code pairing**. Choose **Pairing QR Code** from the menu in the Windows app, then scan the code or open the pairing link.
+- **Timeline**. Browse past transfers by month and search message text or filenames.
+- **File transfers**. Drag files into the window and track each file's progress. Retry a failed file from the transfer list.
+- **Clipboard sync**. Text sent from another device is automatically copied to the Windows clipboard.
+- **Language**. Switch languages in Settings or press `L`.
 - **Responsive & Dark Mode**: Mobile PWA interface with full dark mode support.
 
 ## Build

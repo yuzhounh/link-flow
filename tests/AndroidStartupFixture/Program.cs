@@ -17,7 +17,7 @@ File.WriteAllText(Path.Combine(fixture, "data", "config.json"), "{\"pairing_toke
 var paths = Activator.CreateInstance(pathsType, BindingFlags.Instance | BindingFlags.NonPublic, null, new object[] { fixture }, null)!;
 var server = Activator.CreateInstance(serverType, new object?[] { paths, null })!;
 try {
-    await (Task)serverType.GetMethod("StartAsync")!.Invoke(server, null)!;
+    await (Task)serverType.GetMethod("StartAsync")!.Invoke(server, [false])!;
     // Emulator traffic arrives on host loopback; still exercise phone authentication.
     ((HashSet<string>)serverType.GetField("_localIps", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(server)!).Clear();
     int port = (int)serverType.GetProperty("Port")!.GetValue(server)!;

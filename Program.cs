@@ -15,6 +15,7 @@ namespace LinkFlow;
 /// <summary>Locates the LinkFlow project root (the folder containing static\index.html).</summary>
 internal sealed class AppPaths
 {
+    private const string DailyRootFile = "LinkFlow.root";
     private AppPaths(string root) => Root = root;
 
     public string Root { get; }
@@ -28,9 +29,17 @@ internal sealed class AppPaths
     public string LogPath => Path.Combine(DataDir, "linkflow.log");
     public string IconPath => Path.Combine(StaticDir, "icon.ico");
 
-    public static AppPaths? Find()
+    public static AppPaths? Find(string? executableDirectory = null)
     {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        var dir = new DirectoryInfo(executableDirectory ?? AppContext.BaseDirectory);
+        string marker = Path.Combine(dir.FullName, DailyRootFile);
+        if (File.Exists(marker))
+        {
+            string root = File.ReadAllText(marker).Trim();
+            if (!Path.IsPathFullyQualified(root) || !File.Exists(Path.Combine(root, "static", "index.html")))
+                throw new IOException("LinkFlow.root 指定的项目目录缺少 static\\index.html。");
+            return new AppPaths(Path.GetFullPath(root));
+        }
         while (dir != null)
         {
             if (File.Exists(Path.Combine(dir.FullName, "static", "index.html")))
@@ -46,7 +55,13 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
-        var paths = AppPaths.Find();
+        AppPaths? paths;
+        try { paths = AppPaths.Find(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            MessageBox.Show($"无法读取日用数据目录：{ex.Message}", "LinkFlow", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return 1;
+        }
         if (paths == null)
         {
             MessageBox.Show("未找到 static\\index.html。请把 LinkFlow 放在 LinkFlow 项目目录内运行。", "LinkFlow",

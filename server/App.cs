@@ -63,15 +63,22 @@ internal sealed class LinkFlowServer
     private readonly AppPaths _paths;
     private readonly IHostBridge _host;
     private readonly object _dataLock = new();
+    private readonly object _networkLock = new();
+    private readonly object _peerLock = new();
+    private readonly object _transferLock = new();
     private readonly ConcurrentDictionary<WsClient, byte> _clients = new();
 
     private MessageDb _db = null!;
     private ITimeLimitedDataProtector _attachmentShareProtector = null!;
     private WebApplication? _app;
     private string _token = "";
-    private string _lanIp = "127.0.0.1";
-    private List<string> _allIps = new();
-    private HashSet<string> _localIps = new();
+    private sealed record LanAddresses(List<string> All, HashSet<string> Local)
+    {
+        public string Preferred => All[0];
+    }
+    private volatile LanAddresses _addresses = new(["127.0.0.1"], ["127.0.0.1", "::1"]);
+    private int _activeFileTransfers;
+    private bool _shutdownRequested;
     private volatile bool _autoClipboard = true;
     private HostDiscovery? _discovery;
 
@@ -83,21 +90,19 @@ internal sealed class LinkFlowServer
 
     public int Port { get; private set; }
     public string PcUrl => $"http://localhost:{Port}";
-    public string PhoneUrl => $"http://{_lanIp}:{Port}/?token={Uri.EscapeDataString(_token)}";
+    public string PhoneUrl => $"http://{_addresses.Preferred}:{Port}/?token={Uri.EscapeDataString(_token)}";
 
     private string UploadTempDir => Path.Combine(_paths.DataDir, ".uploads");
 
     // ------------------------------------------------------------------ lifecycle
 
-    public async Task StartAsync()
+    public async Task StartAsync(bool loopbackOnly = false)
     {
         Directory.CreateDirectory(_paths.FilesDir);
         Directory.CreateDirectory(_paths.ThumbsDir);
         _db = new MessageDb(_paths.DbPath);
         _token = LoadOrCreateToken();
-        _allIps = NetworkHelper.GetLanIps();
-        _lanIp = _allIps[0];
-        _localIps = new HashSet<string>(_allIps) { "127.0.0.1", "::1" };
+        RefreshLanAddresses(null, EventArgs.Empty);
 
         int port = NetworkHelper.FindFreePort(AppInfo.DefaultPort);
 
@@ -117,7 +122,7 @@ internal sealed class LinkFlowServer
         {
             options.AddServerHeader = false;
             options.Limits.MaxRequestBodySize = AppInfo.MaxRequestBytes;
-            options.Listen(IPAddress.Any, port);
+            options.Listen(loopbackOnly ? IPAddress.Loopback : IPAddress.Any, port);
         });
 
         var app = builder.Build();
@@ -153,8 +158,11 @@ internal sealed class LinkFlowServer
         await app.StartAsync();
         _app = app;
         Port = port;
+        if (loopbackOnly) return;
+        NetworkChange.NetworkAddressChanged += RefreshLanAddresses;
+        RefreshLanAddresses(null, EventArgs.Empty);
         try {
-            _discovery = new HostDiscovery(_token, port, _allIps);
+            _discovery = new HostDiscovery(_token, port, _addresses.All);
             _discovery.Start();
         } catch (SocketException error) {
             AppLog.Warn(Category, "Startup notifications unavailable; manual connection remains usable", error);
@@ -163,6 +171,7 @@ internal sealed class LinkFlowServer
 
     public async Task StopAsync()
     {
+        NetworkChange.NetworkAddressChanged -= RefreshLanAddresses;
         _discovery?.Dispose();
         _discovery = null;
         foreach (var client in _clients.Keys)
@@ -181,6 +190,17 @@ internal sealed class LinkFlowServer
         }
         await _app.DisposeAsync();
         _app = null;
+    }
+
+    private void RefreshLanAddresses(object? sender, EventArgs args)
+    {
+        lock (_networkLock)
+        {
+            var ips = NetworkHelper.GetLanIps();
+            if (_addresses.All.SequenceEqual(ips)) return;
+            _addresses = new LanAddresses(ips, new HashSet<string>(ips) { "127.0.0.1", "::1" });
+            BroadcastToHosts(new { type = "network_changed", lan_ip = ips[0], all_ips = ips, port = Port });
+        }
     }
 
     private string LoadOrCreateToken()
@@ -216,7 +236,7 @@ internal sealed class LinkFlowServer
         return address.ToString();
     }
 
-    private bool IsHost(HttpContext ctx) => _localIps.Contains(RemoteIp(ctx));
+    private bool IsHost(HttpContext ctx) => _addresses.Local.Contains(RemoteIp(ctx));
 
     private static bool OriginAllowed(HttpContext ctx)
     {
@@ -370,12 +390,14 @@ internal sealed class LinkFlowServer
         }
         if (path.StartsWith("/files/", StringComparison.Ordinal))
         {
-            if (await GuardAsync(ctx)) await ServeManagedFile(ctx, _paths.FilesDir, path.Substring("/files/".Length));
+            if (await GuardAsync(ctx))
+                await RunFileTransfer(ctx, () => ServeManagedFile(ctx, _paths.FilesDir, path["/files/".Length..]));
             return true;
         }
         if (path.StartsWith("/thumbs/", StringComparison.Ordinal))
         {
-            if (await GuardAsync(ctx)) await ServeManagedFile(ctx, _paths.ThumbsDir, path.Substring("/thumbs/".Length));
+            if (await GuardAsync(ctx))
+                await RunFileTransfer(ctx, () => ServeManagedFile(ctx, _paths.ThumbsDir, path["/thumbs/".Length..]));
             return true;
         }
         if (!ApiPaths.Contains(path)) return false;
@@ -393,7 +415,7 @@ internal sealed class LinkFlowServer
             {
                 case "/api/messages": await HandleMessages(ctx); break;
                 case "/api/months": await HandleMonths(ctx); break;
-                case "/api/upload": await HandleUpload(ctx); break;
+                case "/api/upload": await RunFileTransfer(ctx, () => HandleUpload(ctx)); break;
                 case "/api/attachment-share": await CreateAttachmentShare(ctx); break;
                 case "/api/system/info": await HandleSystemInfo(ctx); break;
                 case "/api/system/clipboard": await HandleClipboard(ctx); break;
@@ -517,8 +539,8 @@ internal sealed class LinkFlowServer
             await WriteJson(ctx, new { error = "附件分享链接已失效，或文件已被删除" }, 404);
             return;
         }
-        await TypedResults.PhysicalFile(attachment, GuessMime(attachment),
-            fileDownloadName: Path.GetFileName(attachment), enableRangeProcessing: true).ExecuteAsync(ctx);
+        await RunFileTransfer(ctx, () => TypedResults.PhysicalFile(attachment, GuessMime(attachment),
+            fileDownloadName: Path.GetFileName(attachment), enableRangeProcessing: true).ExecuteAsync(ctx));
     }
 
     private string? FindShareAttachment(string id, bool compressed)
@@ -534,6 +556,10 @@ internal sealed class LinkFlowServer
     {
         if (!HttpMethods.IsPost(ctx.Request.Method)) throw MethodNotAllowed();
 
+        string requestId = ctx.Request.Headers["X-LinkFlow-Upload-Id"].ToString();
+        Guid uploadId = Guid.NewGuid();
+        if (requestId.Length != 0 && !Guid.TryParseExact(requestId, "N", out uploadId))
+            throw new HttpError(400, "无效的文件发送编号，请重新选择文件。");
         string sender = IsHost(ctx) ? "pc" : "phone";
         string note = Arg(ctx, "note") ?? "";
         string device = CleanDeviceName(Arg(ctx, "device"));
@@ -650,7 +676,9 @@ internal sealed class LinkFlowServer
         }
 
         string fileName = SafeFileName(rawName);
+        string recordId = uploadId.ToString();
         Dictionary<string, object?> record;
+        bool replayed = false;
         string? movedPath = null;
         string? movedThumb = null;
         // Phone photos can be several MB; also keep a small JPEG that is handy to paste elsewhere.
@@ -659,32 +687,45 @@ internal sealed class LinkFlowServer
         {
             try
             {
-                // A record-owned path is never reused, even after an attachment is deleted.
-                string month = DateTime.Now.ToString("yyyy-MM", CultureInfo.InvariantCulture);
-                string recordId = Guid.NewGuid().ToString();
-                string relativeDir = $"{month}/{recordId}";
-                string targetDir = Path.Combine(_paths.FilesDir, month, recordId);
-                Directory.CreateDirectory(targetDir);
-
-                string targetPath = Path.Combine(targetDir, fileName);
-                File.Move(tempPath, targetPath);
-                movedPath = targetPath; // Only this request's successful move may be rolled back.
-                record = NewRecord(sender, "file", note.Trim(), fileName, $"{relativeDir}/{fileName}",
-                    size, GuessMime(fileName), device, kind, recordId);
-
-                if (thumbTemp != null)
+                var previous = requestId.Length == 0 ? null : _db.GetById(recordId);
+                if (previous != null)
                 {
-                    string thumbDir = Path.Combine(_paths.ThumbsDir, month, recordId);
-                    Directory.CreateDirectory(thumbDir);
-                    var (stem, _) = SplitExt(fileName);
-                    string thumbName = $"{stem}_compressed.jpg";
-                    string thumbPath = Path.Combine(thumbDir, thumbName);
-                    File.Move(thumbTemp, thumbPath);
-                    movedThumb = thumbPath;
-                    record["thumb_path"] = $"{relativeDir}/{thumbName}";
-                    record["thumb_size"] = new FileInfo(thumbPath).Length;
+                    if (!Equals(previous["msg_type"], "file") || !Equals(previous["sender"], sender) ||
+                        !Equals(previous["file_name"], fileName) || !Equals(previous["file_size"], size))
+                        throw new HttpError(409, "文件发送编号与已保存的附件不一致。");
+                    DeleteQuietly(tempPath);
+                    DeleteQuietly(thumbTemp);
+                    record = previous;
+                    replayed = true;
                 }
-                _db.Insert(record);
+                else
+                {
+                    // Each file has its own storage path, including files with the same name.
+                    string month = DateTime.Now.ToString("yyyy-MM", CultureInfo.InvariantCulture);
+                    string relativeDir = $"{month}/{recordId}";
+                    string targetDir = Path.Combine(_paths.FilesDir, month, recordId);
+                    Directory.CreateDirectory(targetDir);
+
+                    string targetPath = Path.Combine(targetDir, fileName);
+                    File.Move(tempPath, targetPath);
+                    movedPath = targetPath; // Only this request's successful move may be rolled back.
+                    record = NewRecord(sender, "file", note.Trim(), fileName, $"{relativeDir}/{fileName}",
+                        size, GuessMime(fileName), device, kind, recordId);
+
+                    if (thumbTemp != null)
+                    {
+                        string thumbDir = Path.Combine(_paths.ThumbsDir, month, recordId);
+                        Directory.CreateDirectory(thumbDir);
+                        var (stem, _) = SplitExt(fileName);
+                        string thumbName = $"{stem}_compressed.jpg";
+                        string thumbPath = Path.Combine(thumbDir, thumbName);
+                        File.Move(thumbTemp, thumbPath);
+                        movedThumb = thumbPath;
+                        record["thumb_path"] = $"{relativeDir}/{thumbName}";
+                        record["thumb_size"] = new FileInfo(thumbPath).Length;
+                    }
+                    _db.Insert(record);
+                }
             }
             catch
             {
@@ -695,7 +736,8 @@ internal sealed class LinkFlowServer
                 ReportTransfer("failed", "保存失败，请发送端重试");
                 throw;
             }
-            Broadcast(new { type = "new_message", message = record, transfer_id = transferId });
+            if (replayed) Broadcast(new { type = "file_receive_finished", transfer_id = transferId });
+            else Broadcast(new { type = "new_message", message = record, transfer_id = transferId });
         }
 
         await WriteJson(ctx, new { status = "ok", message = record });
@@ -706,25 +748,29 @@ internal sealed class LinkFlowServer
         if (HttpMethods.IsGet(ctx.Request.Method))
         {
             bool isHost = IsHost(ctx);
+            var addresses = _addresses;
             var response = new Dictionary<string, object?>
             {
                 ["status"] = "ok",
                 ["version"] = AppInfo.Version,
-                ["lan_ip"] = _lanIp,
-                ["all_ips"] = _allIps,
+                ["lan_ip"] = addresses.Preferred,
+                ["all_ips"] = addresses.All,
                 ["host_name"] = Environment.MachineName,
                 ["host_kind"] = HostKind,
                 ["port"] = Port,
                 ["auto_clipboard"] = _autoClipboard,
                 ["is_host"] = isHost,
                 ["max_upload_bytes"] = AppInfo.MaxUploadBytes,
+                ["upload_receipts"] = true,
                 ["stats"] = _db.GetStats(),
             };
             if (isHost)
             {
                 response["pairing_token"] = _token;
+                response["online_devices"] = CountPeers();
+                response["active_file_transfers"] = Volatile.Read(ref _activeFileTransfers);
                 // Shown in the pairing dialog: "make sure the device is on <this> Wi-Fi". Not sent to other devices.
-                response["wifi_name"] = NetworkHelper.GetWifiName(_lanIp);
+                response["wifi_name"] = NetworkHelper.GetWifiName(addresses.Preferred);
             }
             await WriteJson(ctx, response);
             return;
@@ -875,13 +921,45 @@ internal sealed class LinkFlowServer
     {
         if (!HttpMethods.IsPost(ctx.Request.Method)) throw MethodNotAllowed();
         RequireHost(ctx);
-        await WriteJson(ctx, new { status = "ok", message = "LinkFlow is shutting down" });
-        await ctx.Response.CompleteAsync();
-        _ = Task.Run(async () =>
+        lock (_transferLock)
         {
-            await Task.Delay(50);
-            _host.RequestShutdown();
-        });
+            if (_activeFileTransfers != 0)
+                throw new HttpError(409, "文件仍在传输，请等传输完成后再退出。");
+            _shutdownRequested = true;
+        }
+        try
+        {
+            await WriteJson(ctx, new { status = "ok", message = "LinkFlow is shutting down" });
+            await ctx.Response.CompleteAsync();
+        }
+        finally
+        {
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(50);
+                _host.RequestShutdown();
+            });
+        }
+    }
+
+    private async Task RunFileTransfer(HttpContext ctx, Func<Task> transfer)
+    {
+        bool accepted;
+        lock (_transferLock)
+        {
+            accepted = !_shutdownRequested;
+            if (accepted) _activeFileTransfers++;
+        }
+        if (!accepted)
+        {
+            await WriteJson(ctx, new { error = "LinkFlow 正在退出，请稍后重试。" }, 503);
+            return;
+        }
+        try { await transfer(); }
+        finally
+        {
+            lock (_transferLock) _activeFileTransfers--;
+        }
     }
 
     private async Task ServeManagedFile(HttpContext ctx, string baseDir, string relative)
@@ -965,6 +1043,14 @@ internal sealed class LinkFlowServer
         foreach (var client in _clients.Keys) client.Send(payload);
     }
 
+    private int CountPeers() => _clients.Keys.Where(c => !c.IsHost).Select(c => c.Ip).Distinct().Count();
+
+    private void BroadcastToHosts(object data)
+    {
+        string payload = Json(data);
+        foreach (var client in _clients.Keys.Where(c => c.IsHost)) client.Send(payload);
+    }
+
     private async Task HandleWebSocket(HttpContext ctx)
     {
         if (!ctx.WebSockets.IsWebSocketRequest)
@@ -975,22 +1061,23 @@ internal sealed class LinkFlowServer
 
         using var socket = await ctx.WebSockets.AcceptWebSocketAsync();
         var client = new WsClient(socket, RemoteIp(ctx), IsHost(ctx));
-        _clients[client] = 0;
-        if (!client.IsHost)
+        lock (_peerLock)
         {
-            // Let the PC window know a device just connected, so it can close the pairing QR dialog.
-            string joined = Json(new { type = "peer_connected" });
-            foreach (var host in _clients.Keys.Where(c => c.IsHost)) host.Send(joined);
+            _clients[client] = 0;
+            client.Send(Json(new
+            {
+                type = "connected",
+                lan_ip = _addresses.Preferred,
+                port = Port,
+                auto_clipboard = _autoClipboard,
+                is_host = client.IsHost,
+                online_devices = client.IsHost ? CountPeers() : (int?)null,
+                text_receipts = true,
+                upload_receipts = true,
+            }));
+            if (!client.IsHost)
+                BroadcastToHosts(new { type = "peer_connected", online_devices = CountPeers() });
         }
-        client.Send(Json(new
-        {
-            type = "connected",
-            lan_ip = _lanIp,
-            port = Port,
-            auto_clipboard = _autoClipboard,
-            is_host = client.IsHost,
-            text_receipts = true,
-        }));
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
         var senderTask = client.RunSenderAsync(cts.Token);
@@ -1016,7 +1103,12 @@ internal sealed class LinkFlowServer
         }
         finally
         {
-            _clients.TryRemove(client, out _);
+            lock (_peerLock)
+            {
+                _clients.TryRemove(client, out _);
+                if (!client.IsHost)
+                    BroadcastToHosts(new { type = "peers_changed", online_devices = CountPeers() });
+            }
             client.Complete();
             cts.Cancel();
             try { await senderTask; } catch { }

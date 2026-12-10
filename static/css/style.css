@@ -1133,6 +1133,55 @@ body.is-mobile .tool-buttons {
 }
 
 /* Drag and Drop Overlay */
+.upload-panel {
+  max-width: 680px;
+  margin: 0 auto 8px;
+  padding: 0 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 16px;
+  background: var(--card-bg);
+  color: var(--text-main);
+}
+
+.upload-header,
+#upload-list > li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.upload-header { font-size: 14px; }
+#upload-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: min(25vh, 180px);
+  overflow: auto;
+}
+#upload-list > li {
+  border-top: 1px solid var(--border-color);
+  padding: 6px 0;
+  min-height: 40px;
+}
+.upload-file { min-width: 0; flex: 1; display: grid; gap: 2px; }
+.upload-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.upload-status { color: var(--text-sub); font-size: 12px; overflow-wrap: anywhere; }
+.upload-failed .upload-status { color: #b83232; }
+[data-theme="dark"] .upload-failed .upload-status { color: #ff9d9d; }
+.upload-file progress { width: 100%; accent-color: var(--primary); }
+.upload-close, .upload-retry {
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--primary);
+  background: transparent;
+  cursor: pointer;
+}
+.upload-close:disabled { color: var(--text-sub); opacity: .6; cursor: default; }
+
 #drop-zone {
   display: none;
   position: absolute;
@@ -1891,7 +1940,7 @@ html.is-mobile #history-banner { margin: 0 16px 8px; padding: 0; min-height: 0; 
 /* Month bar on the phone: tighter gaps so the close button stays on the same row down to 360px wide. */
 html.is-mobile #history-banner { gap: 6px; flex-wrap: nowrap; }
 html.is-mobile .month-nav { gap: 4px; min-width: 0; }
-html.is-mobile .history-close-btn { width: 36px; height: 36px; }
+html.is-mobile #history-banner .history-close-btn { width: 40px; height: 40px; }
 html.is-mobile .month-nav-select, html.is-mobile .month-nav-btn, html.is-mobile .month-nav-today {
   height: 40px; border-radius: 14px; background: var(--card-bg); border-color: var(--border-color); font-size: 14px;
 }
@@ -1924,8 +1973,7 @@ html.is-mobile #message-input {
 }
 html.is-mobile .chat-input-bottom { padding: 0 0 4px; min-height: 0; flex: none; }
 html.is-mobile .tool-buttons, html.is-mobile body .tool-buttons { display: none !important; }
-/* 44dp pill (22dp radius) with a 36dp button inset 4dp: both arcs share one centre. */
-html.is-mobile .chat-input-bottom .send-btn { width: 36px; height: 36px; margin: 0; }
+html.is-mobile .chat-input-bottom .send-btn { width: 40px; height: 40px; margin: 0; }
 html.is-mobile .send-btn .ico-send { display: none; }
 html.is-mobile .send-btn .ico-plus { display: block; }
 html.is-mobile .chat-input-box.has-text .send-btn .ico-send { display: block; width: 18px; height: 18px; }
@@ -1959,6 +2007,9 @@ html.is-mobile #settings-modal .modal-title,
 html.is-mobile #help-modal .modal-title { font-size: 18px; font-weight: 700; }
 html.is-mobile #settings-modal .close-btn,
 html.is-mobile #help-modal .close-btn { width: 48px; height: 48px; margin-right: -12px; border-radius: 16px; color: var(--text-main); }
+html.is-mobile #qr-modal .close-btn,
+html.is-mobile #connection-modal .close-btn,
+html.is-mobile .qr-copy-btn { min-width: 40px; min-height: 40px; }
 html.is-mobile .menu-section { padding: 8px 0; border-bottom: 1px solid var(--border-color); }
 html.is-mobile .menu-row {
   display: flex; align-items: center; gap: 16px; width: 100%; height: 48px; min-height: 48px; padding: 0 12px; box-sizing: border-box;

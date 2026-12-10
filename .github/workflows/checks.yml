@@ -14,9 +14,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
       - run: dotnet run --project tests/UploadRegression/UploadRegression.csproj --configuration Release
       - run: dotnet run --project tests/TransferRegression/TransferRegression.csproj --configuration Release
-      - run: node --test tests/clipboard-files.test.cjs
       - run: dotnet run --project tests/QueryRegression/QueryRegression.csproj --configuration Release
-      - run: node --test tests/timeline-pagination.test.cjs
-      - run: node --test tests/transfer-ui.test.cjs
+      - run: node --test tests/*.test.cjs
+      - name: Android host probe
+        shell: pwsh
+        run: |
+          $classes = 'tmp/Host Probe Regression'
+          New-Item -ItemType Directory -Path $classes -Force | Out-Null
+          javac -encoding UTF-8 -d $classes android/app/src/main/java/com/yuzhounh/linkflow/HostProbe.java tests/HostProbeRegression.java
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          java -cp $classes com.yuzhounh.linkflow.HostProbeRegression
